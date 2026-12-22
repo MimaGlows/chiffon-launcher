@@ -37,3 +37,5 @@ Licensed under the **GNU Affero General Public License v3.0 or later (AGPL-3.0-o
 ---
 
 *NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.*
+
+**Documents:** [Privacy Policy](PRIVACY.md) · [MVP Technical Specification](docs/SPEC.md)
