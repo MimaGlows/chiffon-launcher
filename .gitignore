@@ -1,0 +1,35 @@
+# Node / pnpm / Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+.pnpm-store/
+
+# Rust / Tauri
+target/
+app/src-tauri/target/
+app/src-tauri/gen/
+
+# Gradle / Java
+build/
+.gradle/
+**/build/
+**/.gradle/
+out/
+*.class
+*.jar
+!**/gradle/wrapper/gradle-wrapper.jar
+
+# Test & local scratch directories
+.test/
+.tmp/
+*.log
+probe-logs/
+probe-runs/
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

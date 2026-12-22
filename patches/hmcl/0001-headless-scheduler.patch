@@ -1,0 +1,86 @@
+diff --git a/HMCLCore/src/main/java/org/jackhuang/hmcl/task/Schedulers.java b/HMCLCore/src/main/java/org/jackhuang/hmcl/task/Schedulers.java
+index 3cd70ec..c0cee0a 100644
+--- a/HMCLCore/src/main/java/org/jackhuang/hmcl/task/Schedulers.java
++++ b/HMCLCore/src/main/java/org/jackhuang/hmcl/task/Schedulers.java
+@@ -84,15 +84,27 @@ public final class Schedulers {
+         return Holder.TASK_EXECUTOR;
+     }
+ 
++    // Modified by Chiffon Launcher on 2026-12-22:
++    // Added `-Dhmcl.headless=true` support so `Schedulers.javafx()`, `Schedulers.runOnFxThreadAndWait`,
++    // and `JAVAFX_EXECUTOR` never load `javafx.application.Platform` in headless sidecar processes.
++    private static boolean isHeadless() {
++        return Boolean.getBoolean("hmcl.headless");
++    }
++
+     /// Returns a [SingleThreadExecutor] for the JavaFX application thread.
++    /// In headless mode (`-Dhmcl.headless=true`), returns a dedicated single-thread daemon executor
++    /// that never references `javafx.application.Platform`.
+     public static SingleThreadExecutor javafx() {
+-        return JAVAFX_EXECUTOR;
++        return isHeadless() ? HeadlessFxHolder.EXECUTOR : JAVAFX_EXECUTOR;
+     }
+ 
+     /// Runs the action on the JavaFX thread, even when it is waiting for the calling task.
+-    /// Runs inline before toolkit initialization. Restores interruption after the action completes.
++    /// Runs inline before toolkit initialization or when `-Dhmcl.headless=true`.
++    /// Restores interruption after the action completes.
+     public static void runOnFxThreadAndWait(Runnable action) {
+-        if (JAVAFX_EXECUTOR.isCurrentThread() || !TaskExecution.tryRunAndWait(JAVAFX_EXECUTOR, action))
++        if (isHeadless()
++                || JAVAFX_EXECUTOR.isCurrentThread()
++                || !TaskExecution.tryRunAndWait(JAVAFX_EXECUTOR, action))
+             action.run();
+     }
+ 
+@@ -101,16 +113,48 @@ public final class Schedulers {
+         /// {@inheritDoc}
+         @Override
+         public boolean isCurrentThread() {
+-            return Platform.isFxApplicationThread();
++            return isHeadless()
++                    ? HeadlessFxHolder.EXECUTOR.isCurrentThread()
++                    : Platform.isFxApplicationThread();
+         }
+ 
+         /// {@inheritDoc}
+         @Override
+         public void execute(Runnable command) {
+-            Platform.runLater(command);
++            if (isHeadless()) {
++                HeadlessFxHolder.EXECUTOR.execute(command);
++            } else {
++                Platform.runLater(command);
++            }
+         }
+     };
+ 
++    /// Lazily initialized single-thread daemon executor for `-Dhmcl.headless=true`.
++    /// Tracks its worker thread so `SingleThreadExecutor#isCurrentThread()` is accurate
++    /// and re-entrant `TaskExecution` dispatches never deadlock on the single worker thread.
++    private static final class HeadlessFxHolder {
++        private static volatile @Nullable Thread workerThread;
++
++        private static final ExecutorService DELEGATE = Executors.newSingleThreadExecutor(runnable -> {
++            Thread thread = new Thread(runnable, "HMCL Headless FX");
++            thread.setDaemon(true);
++            workerThread = thread;
++            return thread;
++        });
++
++        private static final SingleThreadExecutor EXECUTOR = new SingleThreadExecutor() {
++            @Override
++            public boolean isCurrentThread() {
++                return Thread.currentThread() == workerThread;
++            }
++
++            @Override
++            public void execute(Runnable command) {
++                DELEGATE.execute(command);
++            }
++        };
++    }
++
+     /// Logs the application shutdown request.
+     public static void shutdown() {
+         LOG.info("Shutting down executor services.");

@@ -1,0 +1,4 @@
+[submodule "third_party/HMCL"]
+	path = third_party/HMCL
+	url = https://github.com/HMCL-dev/HMCL.git
+	shallow = true
