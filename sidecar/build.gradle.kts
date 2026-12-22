@@ -1,3 +1,4 @@
+import java.util.Properties
 import java.util.zip.ZipFile
 
 plugins {
@@ -29,21 +30,54 @@ val javafxClassifier: String = providers.gradleProperty("javafxClassifier").orNu
     }
 }
 
-val useLocalChiffonCore = providers.gradleProperty("chiffonUpdaterDir")
-    .orElse(providers.environmentVariable("CHIFFON_UPDATER_DIR"))
-    .isPresent
+val chiffonCoreProject = project(":chiffon-core")
+val chiffonUpdaterRoot = chiffonCoreProject.projectDir.parentFile
+val chiffonUpdaterProps = Properties().apply {
+    val propsFile = chiffonUpdaterRoot.resolve("gradle.properties")
+    require(propsFile.isFile) {
+        "Expected upstream gradle.properties at ${propsFile.absolutePath}"
+    }
+    propsFile.inputStream().use { load(it) }
+}
+val chiffonCoreVersion = chiffonUpdaterProps.getProperty("project_version")
+    ?.takeIf { it.isNotBlank() }
+    ?: throw GradleException(
+        "Missing 'project_version' in ${chiffonUpdaterRoot.resolve("gradle.properties").absolutePath}"
+    )
+
+project(":chiffon-core") {
+    group = "dev.chiffonupdater"
+    version = chiffonCoreVersion
+    layout.buildDirectory.set(rootProject.layout.buildDirectory.dir("chiffon-core"))
+
+    repositories {
+        mavenCentral()
+    }
+
+    plugins.withType<JavaPlugin>().configureEach {
+        extensions.configure<JavaPluginExtension> {
+            toolchain {
+                languageVersion.set(JavaLanguageVersion.of(21))
+            }
+        }
+        tasks.withType<JavaCompile>().configureEach {
+            options.encoding = "UTF-8"
+            options.release.set(21)
+        }
+        tasks.withType<Test>().configureEach {
+            useJUnitPlatform()
+        }
+    }
+}
 
 dependencies {
     implementation("org.jackhuang:HMCLCore:3.0")
+    implementation(project(":chiffon-core"))
 
     // Runtime ships ONLY javafx-base with an explicit platform classifier.
     // javafx-graphics and javafx-controls are strictly excluded from final lib/.
     compileOnly("org.openjfx:javafx-base:$javafxVersion:$javafxClassifier")
     runtimeOnly("org.openjfx:javafx-base:$javafxVersion:$javafxClassifier")
-
-    if (useLocalChiffonCore) {
-        implementation("dev.chiffonupdater:chiffon-core:0.3.5-rc.2")
-    }
 }
 
 java {
@@ -149,19 +183,34 @@ val verifySidecarDist = tasks.register("verifySidecarDist") {
 
         val expectedJavafxBasePattern = Regex("^javafx-base-.*-${Regex.escape(expectedClassifier)}\\.jar$")
         val javafxBaseJars = jars.filter { expectedJavafxBasePattern.matches(it) }
-        if (javafxBaseJars.isEmpty()) {
+        if (javafxBaseJars.size != 1) {
             throw GradleException(
-                "Expected javafx-base jar with classifier '$expectedClassifier' in ${libDir.absolutePath}, found: $jars"
+                "Expected exactly one javafx-base jar with classifier '$expectedClassifier' in ${libDir.absolutePath}, found: $jars"
             )
         }
 
         val forbiddenJavafxJars = jars.filter {
-            it.startsWith("javafx-graphics") || it.startsWith("javafx-controls")
+            it.startsWith("javafx-graphics") || it.startsWith("javafx-controls") ||
+                (it.startsWith("javafx-") && !expectedJavafxBasePattern.matches(it))
         }
         if (forbiddenJavafxJars.isNotEmpty()) {
             throw GradleException(
                 "Forbidden JavaFX modules found in ${libDir.absolutePath}: $forbiddenJavafxJars"
             )
+        }
+
+        val chiffonCoreFile = libDir.listFiles { f ->
+            f.isFile && (f.name == "chiffon-core.jar" || (f.name.startsWith("chiffon-core-") && f.name.endsWith(".jar")))
+        }?.singleOrNull()
+            ?: throw GradleException("Expected exactly one chiffon-core jar in ${libDir.absolutePath}, found: $jars")
+
+        ZipFile(chiffonCoreFile).use { zip ->
+            val coreEntry = "dev/chiffonupdater/core/ChiffonCore.class"
+            if (zip.getEntry(coreEntry) == null) {
+                throw GradleException(
+                    "chiffon-core jar (${chiffonCoreFile.name}) is missing expected class entry: $coreEntry"
+                )
+            }
         }
 
         val hmclCoreFile = libDir.listFiles { f ->
@@ -184,6 +233,7 @@ val verifySidecarDist = tasks.register("verifySidecarDist") {
 
         logger.lifecycle(
             "[verifySidecarDist] OK: sidecar.jar + ${jars.size - 1} libs, " +
+                "chiffon-core=${chiffonCoreFile.name}, " +
                 "javafx-base=${javafxBaseJars.single()}, no javafx-graphics/javafx-controls, " +
                 "HMCLCore embedded jars verified (${requiredEntries.joinToString()})."
         )

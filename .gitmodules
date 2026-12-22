@@ -2,3 +2,6 @@
 	path = third_party/HMCL
 	url = https://github.com/HMCL-dev/HMCL.git
 	shallow = true
+[submodule "third_party/chiffon-updater"]
+	path = third_party/chiffon-updater
+	url = https://github.com/MimaGlows/chiffon-updater.git

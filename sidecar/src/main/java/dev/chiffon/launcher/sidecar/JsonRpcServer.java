@@ -7,6 +7,7 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import dev.chiffonupdater.core.ChiffonCore;
 import org.jackhuang.hmcl.util.CacheRepository;
 
 import java.nio.file.Path;
@@ -115,6 +116,10 @@ public final class JsonRpcServer {
         result.addProperty("cache_repository_initialized", CacheRepository.getInstance() != null);
         result.addProperty("javafx_base_present", isClassPresent("javafx.beans.property.SimpleObjectProperty"));
         result.addProperty("javafx_graphics_present", isClassPresent("javafx.application.Platform"));
+        result.addProperty("chiffon_core_present", isClassPresent("dev.chiffonupdater.core.ChiffonCore"));
+        result.addProperty("chiffon_core_version", ChiffonCore.VERSION);
+        result.addProperty("chiffon_core_mod_id", ChiffonCore.MOD_ID);
+        result.addProperty("chiffon_core_display_name", ChiffonCore.DISPLAY_NAME);
         return result;
     }
 

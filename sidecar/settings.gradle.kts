@@ -7,21 +7,27 @@ includeBuild("../third_party/HMCL") {
     }
 }
 
-// Reserved integration slot for Chiffon Updater `:core` (`dev.chiffonupdater:chiffon-core`).
-// Never hardcode external local paths; pass `-PchiffonUpdaterDir=../chiffon-updater`
-// or set `CHIFFON_UPDATER_DIR` during local co-development.
+// Direct subproject mount for Chiffon Updater `:core` (`dev.chiffonupdater:chiffon-core`).
+// Defaults to the pinned submodule `../third_party/chiffon-updater`; override locally via
+// `-PchiffonUpdaterDir=../chiffon-updater` or `CHIFFON_UPDATER_DIR` during co-development.
+// Mounting only `:core` bypasses upstream Stonecutter / Fabric Loom / NeoGradle toolchains
+// so pure JDK 21 + Gradle 9.9.3 builds stay clean and hermetic.
 val chiffonUpdaterDirPath = providers.gradleProperty("chiffonUpdaterDir")
     .orElse(providers.environmentVariable("CHIFFON_UPDATER_DIR"))
     .orNull
-if (!chiffonUpdaterDirPath.isNullOrBlank()) {
-    val chiffonUpdaterDir = file(chiffonUpdaterDirPath)
-    require(chiffonUpdaterDir.isDirectory) {
-        "Configured chiffonUpdaterDir does not exist: ${chiffonUpdaterDir.absolutePath}"
-    }
-    @Suppress("UnstableApiUsage")
-    includeBuild(chiffonUpdaterDir) {
-        dependencySubstitution {
-            substitute(module("dev.chiffonupdater:chiffon-core")).using(project(":core"))
-        }
-    }
+    ?.takeIf { it.isNotBlank() }
+
+val chiffonUpdaterDir = if (chiffonUpdaterDirPath != null) {
+    file(chiffonUpdaterDirPath)
+} else {
+    file("../third_party/chiffon-updater")
 }
+
+val chiffonCoreDir = chiffonUpdaterDir.resolve("core")
+require(chiffonCoreDir.isDirectory) {
+    "Expected Chiffon Updater :core directory at ${chiffonCoreDir.absolutePath}. " +
+        "Initialize submodule `third_party/chiffon-updater` or set -PchiffonUpdaterDir / CHIFFON_UPDATER_DIR."
+}
+
+include(":chiffon-core")
+project(":chiffon-core").projectDir = chiffonCoreDir
