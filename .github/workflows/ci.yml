@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-latest
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Set up JDK 21 (Temurin, no OpenJFX)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Ensure Unix script permissions
+        if: runner.os != 'Windows'
+        run: chmod +x scripts/hmcl-patch.sh sidecar/gradlew
+
+      - name: Apply and verify HMCL headless patch (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/hmcl-patch.ps1 --apply
+          ./scripts/hmcl-patch.ps1 --check
+
+      - name: Apply and verify HMCL headless patch (macOS)
+        if: runner.os != 'Windows'
+        run: |
+          ./scripts/hmcl-patch.sh --apply
+          ./scripts/hmcl-patch.sh --check
+
+      - name: Build sidecar and verify distribution assertions (Windows)
+        if: runner.os == 'Windows'
+        working-directory: sidecar
+        shell: pwsh
+        run: .\gradlew.bat check --no-daemon --console=plain
+
+      - name: Build sidecar and verify distribution assertions (macOS)
+        if: runner.os != 'Windows'
+        working-directory: sidecar
+        run: ./gradlew check --no-daemon --console=plain
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "11.28.5"
+
+      - name: Install frontend dependencies and build
+        run: |
+          pnpm --dir app install --frozen-lockfile
+          pnpm --dir app build
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      - name: Cargo check (Tauri shell)
+        working-directory: app/src-tauri
+        run: cargo check
