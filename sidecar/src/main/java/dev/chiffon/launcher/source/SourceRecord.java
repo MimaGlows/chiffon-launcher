@@ -1,0 +1,74 @@
+package dev.chiffon.launcher.source;
+
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
+
+import java.util.Objects;
+
+/**
+ * Persisted subscription source entry stored in {@code <data_dir>/sources.json}.
+ */
+public record SourceRecord(
+        String stageId,
+        String type,
+        String displayName,
+        String packId,
+        String releaseUrl,
+        String stageUrl,
+        String publicKey,
+        String publicKeyFingerprint,
+        String mcVersion,
+        String loader,
+        String loaderVersion,
+        String lastKnownVersion,
+        String lastSyncedVersion,
+        String addedAt,
+        String updatedAt
+) {
+    public static final String TYPE_CHIFFON = "chiffon";
+    public static final String STATE_IDLE = "IDLE";
+
+    public SourceRecord {
+        Objects.requireNonNull(stageId, "stageId");
+        Objects.requireNonNull(type, "type");
+        Objects.requireNonNull(displayName, "displayName");
+        Objects.requireNonNull(packId, "packId");
+        Objects.requireNonNull(releaseUrl, "releaseUrl");
+        Objects.requireNonNull(publicKey, "publicKey");
+        Objects.requireNonNull(publicKeyFingerprint, "publicKeyFingerprint");
+        Objects.requireNonNull(lastKnownVersion, "lastKnownVersion");
+        Objects.requireNonNull(addedAt, "addedAt");
+        Objects.requireNonNull(updatedAt, "updatedAt");
+    }
+
+    public JsonObject toJsonObject(boolean includeRuntimeState) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("stage_id", stageId);
+        obj.addProperty("type", type);
+        if (includeRuntimeState) {
+            obj.addProperty("state", STATE_IDLE);
+        }
+        obj.addProperty("display_name", displayName);
+        obj.addProperty("pack_id", packId);
+        obj.addProperty("release_url", releaseUrl);
+        addNullableString(obj, "stage_url", stageUrl);
+        obj.addProperty("public_key", publicKey);
+        obj.addProperty("public_key_fingerprint", publicKeyFingerprint);
+        addNullableString(obj, "mc_version", mcVersion);
+        addNullableString(obj, "loader", loader);
+        addNullableString(obj, "loader_version", loaderVersion);
+        obj.addProperty("last_known_version", lastKnownVersion);
+        addNullableString(obj, "last_synced_version", lastSyncedVersion);
+        obj.addProperty("added_at", addedAt);
+        obj.addProperty("updated_at", updatedAt);
+        return obj;
+    }
+
+    private static void addNullableString(JsonObject obj, String key, String value) {
+        if (value == null) {
+            obj.add(key, JsonNull.INSTANCE);
+        } else {
+            obj.addProperty(key, value);
+        }
+    }
+}

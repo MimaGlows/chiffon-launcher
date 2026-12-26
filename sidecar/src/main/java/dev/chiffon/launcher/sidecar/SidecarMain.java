@@ -1,5 +1,6 @@
 package dev.chiffon.launcher.sidecar;
 
+import dev.chiffon.launcher.storage.DataDirectoryResolver;
 import org.jackhuang.hmcl.download.DefaultCacheRepository;
 import org.jackhuang.hmcl.util.CacheRepository;
 
@@ -11,7 +12,6 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
@@ -22,7 +22,9 @@ import java.nio.file.Path;
  *   <li>Capture raw {@link FileDescriptor#out} on the very first line for the dedicated NDJSON JSON-RPC writer,
  *       and immediately redirect {@link System#out} to {@link System#err}.</li>
  *   <li>Require {@code -Dhmcl.headless=true}.</li>
+ *   <li>Resolve {@code <data_dir>} and {@code data_dir_mode} via {@link DataDirectoryResolver}.</li>
  *   <li>Initialize {@link CacheRepository#setInstance} with a managed {@link DefaultCacheRepository}
+ *       (defaulting to {@code <data_dir>/cache/hmcl}, preserving explicit {@code --cache-dir} override)
  *       before invoking any other {@code HMCLCore} API.</li>
  *   <li>Exit cleanly on {@code stdin} EOF or {@code system.shutdown}.</li>
  * </ol>
@@ -47,24 +49,21 @@ public final class SidecarMain {
             return;
         }
 
-        Path cacheDir;
-        try {
-            cacheDir = resolveCacheDirectory(args);
-            Files.createDirectories(cacheDir);
-        } catch (IOException e) {
-            System.err.println("[chiffon-sidecar] FATAL: failed to prepare managed cache directory: " + e.getMessage());
-            System.exit(3);
-            return;
-        }
+        DataDirectoryResolver.Resolution dataDirResolution = DataDirectoryResolver.resolve(args);
+        Path dataDir = dataDirResolution.dataDir();
+        String dataDirMode = dataDirResolution.mode();
+        Path cacheDir = resolveCacheDirectory(args, dataDir);
 
         // Invariant 2: Bind HMCLCore's global CacheRepository to our managed cache directory before any HMCLCore call.
         CacheRepository.setInstance(new DefaultCacheRepository(cacheDir));
 
         System.err.println("[chiffon-sidecar] Ready (version=" + SIDECAR_VERSION
                 + ", java=" + System.getProperty("java.version")
-                + ", cacheDir=" + cacheDir.toAbsolutePath() + ")");
+                + ", dataDir=" + dataDir
+                + ", dataDirMode=" + dataDirMode
+                + ", cacheDir=" + cacheDir + ")");
 
-        JsonRpcServer server = new JsonRpcServer(SIDECAR_VERSION, cacheDir);
+        JsonRpcServer server = new JsonRpcServer(SIDECAR_VERSION, dataDir, dataDirMode, cacheDir);
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
@@ -92,26 +91,19 @@ public final class SidecarMain {
         }
     }
 
-    private static Path resolveCacheDirectory(String[] args) {
-        for (int i = 0; i < args.length; i++) {
-            String arg = args[i];
-            if ("--cache-dir".equals(arg) && i + 1 < args.length) {
-                return Path.of(args[i + 1]).toAbsolutePath().normalize();
-            }
-            if (arg.startsWith("--cache-dir=")) {
-                return Path.of(arg.substring("--cache-dir=".length())).toAbsolutePath().normalize();
-            }
+    public static Path resolveCacheDirectory(String[] args, Path dataDir) {
+        String cliCacheDir = DataDirectoryResolver.extractCliOption(args, "--cache-dir");
+        if (cliCacheDir != null && !cliCacheDir.isBlank()) {
+            return Path.of(cliCacheDir.trim()).toAbsolutePath().normalize();
         }
         String sysProp = System.getProperty("chiffon.cache.dir");
         if (sysProp != null && !sysProp.isBlank()) {
-            return Path.of(sysProp).toAbsolutePath().normalize();
+            return Path.of(sysProp.trim()).toAbsolutePath().normalize();
         }
         String env = System.getenv("CHIFFON_CACHE_DIR");
         if (env != null && !env.isBlank()) {
-            return Path.of(env).toAbsolutePath().normalize();
+            return Path.of(env.trim()).toAbsolutePath().normalize();
         }
-        return Path.of(System.getProperty("java.io.tmpdir"), "chiffon-launcher-cache")
-                .toAbsolutePath()
-                .normalize();
+        return dataDir.resolve("cache").resolve("hmcl").toAbsolutePath().normalize();
     }
 }
