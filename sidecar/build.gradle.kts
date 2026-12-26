@@ -78,6 +78,10 @@ dependencies {
     // javafx-graphics and javafx-controls are strictly excluded from final lib/.
     compileOnly("org.openjfx:javafx-base:$javafxVersion:$javafxClassifier")
     runtimeOnly("org.openjfx:javafx-base:$javafxVersion:$javafxClassifier")
+
+    testImplementation(platform("org.junit:junit-bom:5.11.4"))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 java {
@@ -106,6 +110,10 @@ tasks.jar {
 tasks.withType<JavaCompile>().configureEach {
     options.encoding = "UTF-8"
     options.release.set(21)
+}
+
+tasks.test {
+    useJUnitPlatform()
 }
 
 val verifyHmclPatch = tasks.register("verifyHmclPatch") {

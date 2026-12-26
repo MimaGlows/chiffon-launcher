@@ -211,6 +211,8 @@ The sidecar supports **bounded multi-source concurrent downloads/installs** whil
 
 ### 8.5 Method Namespaces & Example Messages
 
+> Detailed per-method JSON-RPC 2.0 schemas, `<data_dir>` rules, and error codes are maintained in [IPC.md](IPC.md).
+
 | Namespace | Direction | Examples |
 | :--- | :--- | :--- |
 | `system.*` | Rust → Java | `system.ping`, `system.info`, `system.getState`, `system.shutdown` |
