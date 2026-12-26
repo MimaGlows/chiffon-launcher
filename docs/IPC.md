@@ -1,4 +1,4 @@
-# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3)
+# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3 / M1.4)
 
 Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (**NDJSON**) conforming to **JSON-RPC 2.0**. All logs go strictly to `stderr`.
 
@@ -73,8 +73,8 @@ Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (
 | `STAGE_NOT_FOUND` | `-32033` | `false` | Target `stage_id` does not exist in `sources.json` |
 | `IO_ERROR` | `-32040` | `false` | Corrupt `sources.json`, unsupported `schema_version`, or filesystem I/O error |
 | `TASK_NOT_FOUND` | `-32050` | `false` | `task_id` is not present in `active_tasks` |
-| `STAGE_BUSY` | `-32051` | `true` | Target `stage_id` has an active sync task (including `CANCELLING`); blocks duplicate `sync.apply`, `sync.setOptionalSelections`, `source.trust`, and `source.remove` |
-| `SYNC_CONCURRENCY_LIMIT` | `-32052` | `true` | Global concurrent sync limit reached (`1` in M1.3; cross-stage conflict) |
+| `STAGE_BUSY` | `-32051` | `true` | Target `stage_id` has an active sync task (`QUEUED`, `RUNNING`, or `CANCELLING`); blocks duplicate `sync.apply`, `sync.setOptionalSelections`, `source.trust`, and `source.remove` |
+| `SYNC_CONCURRENCY_LIMIT` | `-32052` | `true` | Global sync FIFO queue cap reached (`32` queued tasks while all concurrent slots are busy) |
 | `PLAN_STALE` | `-32053` | `true` | Remote `release.json` version differs from `expected_version` supplied to `sync.apply` |
 | `OPTIONAL_SELECTION_REQUIRED` | `-32054` | `false` | `allow_optional_prompt` is `true` and manifest declares unanswered optional groups (`details.group_ids`) |
 | `INVALID_OPTIONAL_SELECTION` | `-32055` | `false` | Invalid or blank optional group ID in `sync.setOptionalSelections` |
@@ -238,7 +238,7 @@ Atomically removes `stage_id` from `sources.json` first, then cleans `<data_dir>
 
 ### 3.5 `system.getState`
 
-Returns the authoritative full backend snapshot. In M1.3, `stages[].state` reflects live runtime state (`"IDLE"`, `"SYNCING"`, or `"ERROR"`), `stages[].last_error` holds the in-memory failure object (cleared on the next `sync.apply` or successful `source.trust`), and `active_tasks` lists in-flight tasks.
+Returns the authoritative full backend snapshot. `stages[].state` reflects live runtime state (`"IDLE"`, `"SYNCING"` for `QUEUED` / `RUNNING` / `CANCELLING`, or `"ERROR"`), `stages[].last_error` holds the in-memory failure object (cleared on the next `sync.apply` or successful `source.trust`), and `active_tasks` lists all in-flight tasks ordered with `RUNNING` / `CANCELLING` tasks first (sorted by `started_at` ascending) followed by `QUEUED` tasks (sorted by `queue_position` ascending, 1-based).
 
 **Request:**
 ```json
@@ -304,22 +304,34 @@ Returns sidecar runtime and integration diagnostics, including `data_dir` and `d
     "cache_dir": "C:\\ChiffonLauncher\\data\\cache\\hmcl",
     "cache_repository_initialized": true,
     "chiffon_core_present": true,
-    "chiffon_core_version": "0.3.5-rc.2"
+    "chiffon_core_version": "0.3.5-rc.2",
+    "max_concurrent_syncs": 2,
+    "max_queued_syncs": 32,
+    "per_task_download_concurrency": 8
   }
 }
 ```
 
 ### 3.7 `system.shutdown` & `stdin` EOF
 
-Marks `shuttingDown = true` (rejecting subsequent `sync.plan` and `sync.apply` calls with `SHUTTING_DOWN` / `-32058`), requests cancellation for all in-flight sync tasks while strictly respecting `COMMITTING` (never interrupting an active `TransactionCommitter`), and waits up to **3 seconds** for active tasks to finish rollback or commit before flushing `stdout` and exiting with code `0`. Closing `stdin` (EOF) executes the exact same graceful shutdown path.
+Marks `shuttingDown = true` (rejecting subsequent `sync.plan` and `sync.apply` calls with `SHUTTING_DOWN` / `-32058`), **first immediately drains and cancels all `QUEUED` tasks** (releasing their per-stage locks, restoring `IDLE`, and emitting `event.taskFinished` with `status: "CANCELLED"` and `duration_ms: 0`), then requests cancellation for all running in-flight sync tasks while strictly respecting `COMMITTING` (never interrupting an active `TransactionCommitter`), and waits up to **3 seconds** for active tasks to finish rollback or commit before flushing `stdout` and exiting with code `0`. Closing `stdin` (EOF) executes the exact same graceful shutdown path.
 
 ---
 
-## 4. Single-Source Sync Methods (M1.3)
+## 4. Multi-Source Sync Methods & Bounded Concurrency (M1.3 / M1.4)
 
-All `sync.*` methods accept only `stage_id` (or `task_id` for `sync.cancel`) and read the trusted `release_url`, canonical 44-byte SPKI Base64 `public_key`, and `pack_id` from `sources.json`. Each `sync.plan` / `sync.apply` instantiates an isolated `:chiffon-core` `DownloadEngine` closed idempotently in `finally`.
+All `sync.*` methods accept only `stage_id` (or `task_id` for `sync.cancel`) and read the trusted `release_url`, canonical 44-byte SPKI Base64 `public_key`, and `pack_id` from `sources.json`. Each `sync.plan` / `sync.apply` instantiates an isolated `:chiffon-core` `DownloadEngine` closed idempotently in `finally`; queued tasks do **not** instantiate `DownloadEngine` or fetch any manifest until dequeued into `PREPARING`.
 
-In M1.3, each `stage_id` is protected by a per-stage mutex and the global active `sync.apply` concurrency limit is **1** (same-stage conflict → `STAGE_BUSY` / `-32051`; cross-stage conflict → `SYNC_CONCURRENCY_LIMIT` / `-32052`). While a stage has an active sync task (including `CANCELLING`), `source.trust`, `source.remove`, and `sync.setOptionalSelections` return `STAGE_BUSY` for that `stage_id`.
+### Concurrency, FIFO Queue & Download Budget (M1.4)
+
+- **Cross-source concurrency limit**: defaults to **`2`**, configurable via CLI `--max-concurrent-syncs <n>` (or `--max-concurrent-syncs=<n>`) or environment variable `CHIFFON_MAX_CONCURRENT_SYNCS`, clamped to **`1..4`** (CLI > env > default `2`; no `config.json` yet).
+- **Per-stage mutex**: unchanged — while a `stage_id` has any in-flight task (`QUEUED`, `RUNNING`, or `CANCELLING`), duplicate `sync.apply`, `sync.setOptionalSelections`, `source.trust`, and `source.remove` return `STAGE_BUSY` (`-32051`).
+- **FIFO `QUEUED` queue**: when different stages exceed `max_concurrent_syncs`, excess tasks enter a FIFO queue (max **`32`**; exceeding `32` returns `SYNC_CONCURRENCY_LIMIT` / `-32052`). While queued, `stages[].state` is `"SYNCING"`. When any running task reaches a terminal state and releases its slot, the head of the FIFO queue is immediately dequeued into `RUNNING` / `PREPARING`, and an immediate `event.progress` (`status: "RUNNING"`, `phase: "PREPARING"`, `cancellable: true`) is emitted.
+- **Per-task download concurrency budget**: `:chiffon-core`'s `DownloadConfig` exposes per-task `concurrency` (`1..8`, bounded by `UpdaterConfig.MAX_CONCURRENCY = 8`), while `DownloadEngine` owns a private fixed `ExecutorService` and does not expose an injectable shared executor/semaphore (and `DownloadRuntimeControl` cannot be shared across tasks because `switchPreferredMirror` is used for per-task cancellation abort). Accordingly, `SyncService` budgets per-task download concurrency as `min(8, max(4, floor(24 / max_concurrent_syncs)))`:
+  - `max_concurrent_syncs = 1` → `8` per task (max 8 total)
+  - `max_concurrent_syncs = 2` → `8` per task (max 16 total)
+  - `max_concurrent_syncs = 3` → `8` per task (max 24 total)
+  - `max_concurrent_syncs = 4` → `6` per task (max 24 total)
 
 ### 4.1 `sync.plan`
 
@@ -438,7 +450,7 @@ Starts an asynchronous single-source synchronization task and returns immediatel
 }
 ```
 
-**Response:**
+**Response (started immediately):**
 ```json
 {
   "jsonrpc": "2.0",
@@ -450,7 +462,28 @@ Starts an asynchronous single-source synchronization task and returns immediatel
     "status": "RUNNING",
     "phase": "PREPARING",
     "cancellable": true,
+    "queue_position": null,
+    "queued_at": "2026-12-26T12:00:10Z",
     "started_at": "2026-12-26T12:00:10Z"
+  }
+}
+```
+
+**Response (enqueued when all concurrent slots are busy):**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-12b",
+  "result": {
+    "task_id": "sync-660e8400-e29b-41d4-a716-446655440001",
+    "type": "sync",
+    "stage_id": "third-smp",
+    "status": "QUEUED",
+    "phase": "QUEUED",
+    "cancellable": true,
+    "queue_position": 1,
+    "queued_at": "2026-12-26T12:00:11Z",
+    "started_at": null
   }
 }
 ```
@@ -472,6 +505,10 @@ Requests cancellation of an active sync task by `task_id` and immediately return
 ```
 
 **Responses:**
+- Accepted for a `QUEUED` task (immediately removed from queue, releases per-stage lock, stage returns to `IDLE`, and emits `event.taskFinished` with `status: "CANCELLED"`, `duration_ms: 0`):
+  ```json
+  {"jsonrpc":"2.0","id":"req-13","result":{"task_id":"sync-...","accepted":true,"already_cancelling":false,"status":"CANCELLED","phase":"QUEUED"}}
+  ```
 - Accepted during `PREPARING` / `DOWNLOADING` / `VERIFYING`:
   ```json
   {"jsonrpc":"2.0","id":"req-13","result":{"task_id":"sync-...","accepted":true,"already_cancelling":false,"phase":"DOWNLOADING"}}

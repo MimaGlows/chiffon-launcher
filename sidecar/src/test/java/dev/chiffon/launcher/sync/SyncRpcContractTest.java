@@ -513,10 +513,17 @@ class SyncRpcContractTest {
             optA.add("selections", new JsonObject());
             assertRpcError(call(server, "sync.setOptionalSelections", optA), RpcErrorCode.STAGE_BUSY);
 
-            // Cross-stage conflict -> SYNC_CONCURRENCY_LIMIT
+            // Cross-stage request when concurrency=2 starts immediately in parallel
             JsonObject applyB = new JsonObject();
             applyB.addProperty("stage_id", "pack-b");
-            assertRpcError(call(server, "sync.apply", applyB), RpcErrorCode.SYNC_CONCURRENCY_LIMIT);
+            JsonObject applyBResp = call(server, "sync.apply", applyB);
+            assertFalse(applyBResp.has("error"), "With default M1.4 concurrency=2, second stage should start immediately: " + applyBResp);
+            String taskB = applyBResp.getAsJsonObject("result").get("task_id").getAsString();
+            assertEquals("RUNNING", applyBResp.getAsJsonObject("result").get("status").getAsString());
+            assertTrue(applyBResp.getAsJsonObject("result").get("queue_position").isJsonNull());
+
+            JsonObject finishedB = waitForTaskFinished(events, taskB, 10_000);
+            assertEquals("COMPLETED", finishedB.get("status").getAsString());
 
             releaseDownload.countDown();
             JsonObject finished = waitForTaskFinished(events, taskA, 10_000);

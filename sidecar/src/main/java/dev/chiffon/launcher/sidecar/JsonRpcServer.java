@@ -81,7 +81,42 @@ public final class JsonRpcServer {
             Path cacheDir,
             Writer outputWriter
     ) {
-        this(sidecarVersion, dataDir, dataDirMode, cacheDir, outputWriter, null, ProgressThrottler.DEFAULT_WINDOW_MS, null, null);
+        this(
+                sidecarVersion,
+                dataDir,
+                dataDirMode,
+                cacheDir,
+                outputWriter,
+                null,
+                ProgressThrottler.DEFAULT_WINDOW_MS,
+                null,
+                null,
+                SyncService.DEFAULT_MAX_CONCURRENT_SYNCS,
+                SyncService.DEFAULT_MAX_QUEUED_SYNCS
+        );
+    }
+
+    public JsonRpcServer(
+            String sidecarVersion,
+            Path dataDir,
+            String dataDirMode,
+            Path cacheDir,
+            Writer outputWriter,
+            int maxConcurrentSyncs
+    ) {
+        this(
+                sidecarVersion,
+                dataDir,
+                dataDirMode,
+                cacheDir,
+                outputWriter,
+                null,
+                ProgressThrottler.DEFAULT_WINDOW_MS,
+                null,
+                null,
+                maxConcurrentSyncs,
+                SyncService.DEFAULT_MAX_QUEUED_SYNCS
+        );
     }
 
     public JsonRpcServer(
@@ -112,6 +147,34 @@ public final class JsonRpcServer {
             Supplier<TransactionCommitter.OperationHook> commitOperationHookSupplier,
             Runnable preDownloadTestHook
     ) {
+        this(
+                sidecarVersion,
+                dataDir,
+                dataDirMode,
+                cacheDir,
+                outputWriter,
+                notificationSink,
+                progressThrottleMs,
+                commitOperationHookSupplier,
+                preDownloadTestHook,
+                SyncService.DEFAULT_MAX_CONCURRENT_SYNCS,
+                SyncService.DEFAULT_MAX_QUEUED_SYNCS
+        );
+    }
+
+    public JsonRpcServer(
+            String sidecarVersion,
+            Path dataDir,
+            String dataDirMode,
+            Path cacheDir,
+            Writer outputWriter,
+            Consumer<String> notificationSink,
+            long progressThrottleMs,
+            Supplier<TransactionCommitter.OperationHook> commitOperationHookSupplier,
+            Runnable preDownloadTestHook,
+            int maxConcurrentSyncs,
+            int maxQueuedSyncs
+    ) {
         this.sidecarVersion = Objects.requireNonNull(sidecarVersion, "sidecarVersion");
         this.dataDir = Objects.requireNonNull(dataDir, "dataDir").toAbsolutePath().normalize();
         this.dataDirMode = Objects.requireNonNull(dataDirMode, "dataDirMode");
@@ -130,7 +193,9 @@ public final class JsonRpcServer {
                 this::emitNotification,
                 progressThrottleMs,
                 commitOperationHookSupplier,
-                preDownloadTestHook
+                preDownloadTestHook,
+                maxConcurrentSyncs,
+                maxQueuedSyncs
         );
         this.sourceService = new SourceService(
                 store,
@@ -345,6 +410,9 @@ public final class JsonRpcServer {
         result.addProperty("chiffon_core_version", ChiffonCore.VERSION);
         result.addProperty("chiffon_core_mod_id", ChiffonCore.MOD_ID);
         result.addProperty("chiffon_core_display_name", ChiffonCore.DISPLAY_NAME);
+        result.addProperty("max_concurrent_syncs", syncService.maxConcurrentSyncs());
+        result.addProperty("max_queued_syncs", syncService.maxQueuedSyncs());
+        result.addProperty("per_task_download_concurrency", syncService.perTaskDownloadConcurrency());
         return result;
     }
 
