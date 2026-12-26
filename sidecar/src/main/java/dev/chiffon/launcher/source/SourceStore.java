@@ -28,12 +28,15 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Supplier;
 
 /**
- * Atomic JSON store for subscribed sources at {@code <data_dir>/sources.json}.
+ * Atomic, thread-safe JSON store for subscribed sources at {@code <data_dir>/sources.json}.
  *
  * <p>Contracts:
  * <ul>
+ *   <li>Protected by a {@link ReentrantReadWriteLock} for safe concurrent reads and atomic read-modify-write updates.</li>
  *   <li>Missing {@code sources.json} is treated as a valid empty list without writing to disk.</li>
  *   <li>Malformed JSON, unsupported {@code schema_version}, or corrupt records raise {@code IO_ERROR}
  *       and NEVER overwrite or clear the existing file.</li>
@@ -54,6 +57,7 @@ public final class SourceStore {
 
     private final Path dataDir;
     private final Path storeFile;
+    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
 
     public SourceStore(Path dataDir) {
         this.dataDir = Objects.requireNonNull(dataDir, "dataDir").toAbsolutePath().normalize();
@@ -68,7 +72,30 @@ public final class SourceStore {
         return storeFile;
     }
 
-    public synchronized List<SourceRecord> loadAll() {
+    /**
+     * Runs a multi-step read-modify-write operation while holding the exclusive write lock.
+     * Reentrant for nested {@link #loadAll()} and {@link #saveAll(List)} calls on the same thread.
+     */
+    public <T> T withWriteLock(Supplier<T> action) {
+        Objects.requireNonNull(action, "action");
+        rwLock.writeLock().lock();
+        try {
+            return action.get();
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    public List<SourceRecord> loadAll() {
+        rwLock.readLock().lock();
+        try {
+            return loadAllUnlocked();
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    private List<SourceRecord> loadAllUnlocked() {
         if (!Files.exists(storeFile)) {
             return List.of();
         }
@@ -147,32 +174,106 @@ public final class SourceStore {
         return List.copyOf(records);
     }
 
-    public synchronized Optional<SourceRecord> findByPackId(String packId) {
+    public Optional<SourceRecord> findByPackId(String packId) {
         if (packId == null) {
             return Optional.empty();
         }
-        for (SourceRecord record : loadAll()) {
-            if (packId.equals(record.packId())) {
-                return Optional.of(record);
+        rwLock.readLock().lock();
+        try {
+            for (SourceRecord record : loadAllUnlocked()) {
+                if (packId.equals(record.packId())) {
+                    return Optional.of(record);
+                }
             }
+            return Optional.empty();
+        } finally {
+            rwLock.readLock().unlock();
         }
-        return Optional.empty();
     }
 
-    public synchronized Optional<SourceRecord> findByStageId(String stageId) {
+    public Optional<SourceRecord> findByStageId(String stageId) {
         if (stageId == null) {
             return Optional.empty();
         }
-        for (SourceRecord record : loadAll()) {
-            if (stageId.equals(record.stageId())) {
-                return Optional.of(record);
+        rwLock.readLock().lock();
+        try {
+            for (SourceRecord record : loadAllUnlocked()) {
+                if (stageId.equals(record.stageId())) {
+                    return Optional.of(record);
+                }
             }
+            return Optional.empty();
+        } finally {
+            rwLock.readLock().unlock();
         }
-        return Optional.empty();
     }
 
-    public synchronized void saveAll(List<SourceRecord> records) {
+    /**
+     * Atomically updates a single stage's sync metadata inside the write lock.
+     * Must ONLY be called when a sync task finishes with {@code COMPLETED}.
+     */
+    public Optional<SourceRecord> updateSyncMetadata(
+            String stageId,
+            String lastKnownVersion,
+            String lastSyncedVersion,
+            String mcVersion,
+            String loader,
+            String loaderVersion,
+            String updatedAt
+    ) {
+        Objects.requireNonNull(stageId, "stageId");
+        Objects.requireNonNull(lastKnownVersion, "lastKnownVersion");
+        Objects.requireNonNull(updatedAt, "updatedAt");
+        rwLock.writeLock().lock();
+        try {
+            List<SourceRecord> existing = loadAllUnlocked();
+            List<SourceRecord> updated = new ArrayList<>(existing.size());
+            SourceRecord matched = null;
+            for (SourceRecord rec : existing) {
+                if (stageId.equals(rec.stageId())) {
+                    matched = new SourceRecord(
+                            rec.stageId(),
+                            rec.type(),
+                            rec.displayName(),
+                            rec.packId(),
+                            rec.releaseUrl(),
+                            rec.stageUrl(),
+                            rec.publicKey(),
+                            rec.publicKeyFingerprint(),
+                            mcVersion != null ? mcVersion : rec.mcVersion(),
+                            loader != null ? loader : rec.loader(),
+                            loaderVersion != null ? loaderVersion : rec.loaderVersion(),
+                            lastKnownVersion,
+                            lastSyncedVersion,
+                            rec.addedAt(),
+                            updatedAt
+                    );
+                    updated.add(matched);
+                } else {
+                    updated.add(rec);
+                }
+            }
+            if (matched == null) {
+                return Optional.empty();
+            }
+            saveAllUnlocked(updated);
+            return Optional.of(matched);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    public void saveAll(List<SourceRecord> records) {
         Objects.requireNonNull(records, "records");
+        rwLock.writeLock().lock();
+        try {
+            saveAllUnlocked(records);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    private void saveAllUnlocked(List<SourceRecord> records) {
         JsonObject root = new JsonObject();
         root.addProperty("schema_version", SCHEMA_VERSION);
         JsonArray stagesArr = new JsonArray();

@@ -1,16 +1,19 @@
 package dev.chiffon.launcher.sidecar;
 
 import dev.chiffon.launcher.storage.DataDirectoryResolver;
+import dev.chiffon.launcher.sync.SyncService;
 import org.jackhuang.hmcl.download.DefaultCacheRepository;
 import org.jackhuang.hmcl.util.CacheRepository;
 
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.io.PrintStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 
@@ -26,7 +29,8 @@ import java.nio.file.Path;
  *   <li>Initialize {@link CacheRepository#setInstance} with a managed {@link DefaultCacheRepository}
  *       (defaulting to {@code <data_dir>/cache/hmcl}, preserving explicit {@code --cache-dir} override)
  *       before invoking any other {@code HMCLCore} API.</li>
- *   <li>Exit cleanly on {@code stdin} EOF or {@code system.shutdown}.</li>
+ *   <li>Exit cleanly on {@code stdin} EOF or {@code system.shutdown}, cancelling in-flight tasks
+ *       (respecting {@code COMMITTING}) and waiting up to 3 seconds before terminating.</li>
  * </ol>
  */
 public final class SidecarMain {
@@ -37,10 +41,12 @@ public final class SidecarMain {
 
     public static void main(String[] args) {
         // Invariant 1: Take over System.out on the very first line before any library can print to stdout.
-        final PrintStream rpcOut = new PrintStream(
-                new BufferedOutputStream(new FileOutputStream(FileDescriptor.out)),
-                true,
-                StandardCharsets.UTF_8);
+        final Writer rpcOut = new BufferedWriter(
+                new OutputStreamWriter(
+                        new BufferedOutputStream(new FileOutputStream(FileDescriptor.out)),
+                        StandardCharsets.UTF_8
+                )
+        );
         System.setOut(System.err);
 
         if (!Boolean.getBoolean("hmcl.headless")) {
@@ -63,31 +69,38 @@ public final class SidecarMain {
                 + ", dataDirMode=" + dataDirMode
                 + ", cacheDir=" + cacheDir + ")");
 
-        JsonRpcServer server = new JsonRpcServer(SIDECAR_VERSION, dataDir, dataDirMode, cacheDir);
+        JsonRpcServer server = new JsonRpcServer(SIDECAR_VERSION, dataDir, dataDirMode, cacheDir, rpcOut);
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 if (line.isBlank()) {
                     continue;
                 }
-                JsonRpcServer.DispatchOutcome outcome = server.handleLine(line);
-                if (outcome.responseJson() != null) {
-                    rpcOut.println(outcome.responseJson());
-                    rpcOut.flush();
-                }
-                if (outcome.shouldShutdown()) {
-                    System.err.println("[chiffon-sidecar] Shutdown requested via JSON-RPC; exiting.");
+                boolean shouldShutdown = server.processLine(line);
+                if (shouldShutdown) {
+                    System.err.println("[chiffon-sidecar] Shutdown requested via JSON-RPC; waiting for active tasks.");
                     break;
                 }
             }
             if (line == null) {
-                System.err.println("[chiffon-sidecar] stdin EOF reached; exiting.");
+                System.err.println("[chiffon-sidecar] stdin EOF reached; initiating graceful shutdown.");
+                server.initiateShutdown();
+            }
+            boolean drained = server.awaitShutdown(SyncService.DEFAULT_SHUTDOWN_WAIT_MS);
+            if (!drained) {
+                System.err.println("[chiffon-sidecar] Active tasks did not finish within "
+                        + SyncService.DEFAULT_SHUTDOWN_WAIT_MS + "ms; exiting.");
             }
         } catch (IOException e) {
             System.err.println("[chiffon-sidecar] IO error while reading stdin: " + e.getMessage());
+            server.initiateShutdown();
+            server.awaitShutdown(SyncService.DEFAULT_SHUTDOWN_WAIT_MS);
             System.exit(1);
         } finally {
-            rpcOut.flush();
+            try {
+                rpcOut.flush();
+            } catch (IOException ignored) {
+            }
         }
     }
 

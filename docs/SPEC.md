@@ -222,7 +222,7 @@ The sidecar supports **bounded multi-source concurrent downloads/installs** whil
 | `runtime.*` | Rust → Java | `runtime.detect`, `runtime.ensureJava`, `runtime.listManaged` |
 | `launch.*` | Rust → Java | `launch.start`, `launch.kill`, `launch.status` |
 | `status.*` | Rust → Java | `status.queryServer` |
-| `event.*` | Java → Rust | `event.authDeviceCode`, `event.progress`, `event.gameStateChanged`, `event.log` |
+| `event.*` | Java → Rust | `event.authDeviceCode`, `event.progress`, `event.taskFinished`, `event.gameStateChanged`, `event.log` |
 
 **Request (Rust → Java):**
 

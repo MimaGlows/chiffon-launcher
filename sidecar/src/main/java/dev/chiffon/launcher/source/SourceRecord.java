@@ -27,6 +27,8 @@ public record SourceRecord(
 ) {
     public static final String TYPE_CHIFFON = "chiffon";
     public static final String STATE_IDLE = "IDLE";
+    public static final String STATE_SYNCING = "SYNCING";
+    public static final String STATE_ERROR = "ERROR";
 
     public SourceRecord {
         Objects.requireNonNull(stageId, "stageId");
@@ -42,11 +44,20 @@ public record SourceRecord(
     }
 
     public JsonObject toJsonObject(boolean includeRuntimeState) {
+        return toJsonObject(includeRuntimeState, STATE_IDLE, null);
+    }
+
+    public JsonObject toJsonObject(String runtimeState, JsonObject lastError) {
+        return toJsonObject(true, runtimeState == null ? STATE_IDLE : runtimeState, lastError);
+    }
+
+    private JsonObject toJsonObject(boolean includeRuntimeState, String runtimeState, JsonObject lastError) {
         JsonObject obj = new JsonObject();
         obj.addProperty("stage_id", stageId);
         obj.addProperty("type", type);
         if (includeRuntimeState) {
-            obj.addProperty("state", STATE_IDLE);
+            obj.addProperty("state", runtimeState);
+            obj.add("last_error", lastError == null ? JsonNull.INSTANCE : lastError.deepCopy());
         }
         obj.addProperty("display_name", displayName);
         obj.addProperty("pack_id", packId);
