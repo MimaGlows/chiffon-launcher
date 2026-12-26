@@ -13,19 +13,34 @@ import dev.chiffon.launcher.source.SourceRecord;
 import dev.chiffon.launcher.source.SourceService;
 import dev.chiffon.launcher.source.SourceStore;
 import dev.chiffon.launcher.storage.DataDirectoryResolver;
+import dev.chiffon.launcher.sync.ProgressThrottler;
+import dev.chiffon.launcher.sync.SyncService;
 import dev.chiffonupdater.core.ChiffonCore;
+import dev.chiffonupdater.core.manifest.SignatureChainVerifier;
+import dev.chiffonupdater.core.tx.TransactionCommitter;
 import org.jackhuang.hmcl.util.CacheRepository;
 
+import java.io.IOException;
+import java.io.Writer;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * NDJSON JSON-RPC 2.0 dispatcher for the headless Java sidecar.
  *
  * <p>Implements {@code system.ping}, {@code system.info}, {@code system.getState}, {@code system.shutdown},
- * {@code source.inspect}, {@code source.trust}, {@code source.list}, and {@code source.remove}.
+ * {@code source.inspect}, {@code source.trust}, {@code source.list}, {@code source.remove},
+ * {@code sync.plan}, {@code sync.setOptionalSelections}, {@code sync.apply}, and {@code sync.cancel}.
+ *
+ * <p>All writes to the raw NDJSON output stream (RPC responses and asynchronous {@code event.*} notifications)
+ * are serialized under a single {@link #outputLock} mutex and flushed atomically per line.
  */
 public final class JsonRpcServer {
     private static final String JSONRPC_VERSION = "2.0";
@@ -40,6 +55,11 @@ public final class JsonRpcServer {
     private final String dataDirMode;
     private final Path cacheDir;
     private final SourceService sourceService;
+    private final SyncService syncService;
+
+    private final Object outputLock = new Object();
+    private final Writer outputWriter;
+    private final Consumer<String> notificationSink;
 
     public JsonRpcServer(String sidecarVersion, Path cacheDir) {
         this(
@@ -51,7 +71,17 @@ public final class JsonRpcServer {
     }
 
     public JsonRpcServer(String sidecarVersion, Path dataDir, String dataDirMode, Path cacheDir) {
-        this(sidecarVersion, dataDir, dataDirMode, cacheDir, new SourceService(new SourceStore(dataDir)));
+        this(sidecarVersion, dataDir, dataDirMode, cacheDir, null, null, ProgressThrottler.DEFAULT_WINDOW_MS, null, null);
+    }
+
+    public JsonRpcServer(
+            String sidecarVersion,
+            Path dataDir,
+            String dataDirMode,
+            Path cacheDir,
+            Writer outputWriter
+    ) {
+        this(sidecarVersion, dataDir, dataDirMode, cacheDir, outputWriter, null, ProgressThrottler.DEFAULT_WINDOW_MS, null, null);
     }
 
     public JsonRpcServer(
@@ -66,9 +96,130 @@ public final class JsonRpcServer {
         this.dataDirMode = Objects.requireNonNull(dataDirMode, "dataDirMode");
         this.cacheDir = Objects.requireNonNull(cacheDir, "cacheDir").toAbsolutePath().normalize();
         this.sourceService = Objects.requireNonNull(sourceService, "sourceService");
+        this.outputWriter = null;
+        this.notificationSink = null;
+        this.syncService = new SyncService(sourceService.store(), this::emitNotification);
+    }
+
+    public JsonRpcServer(
+            String sidecarVersion,
+            Path dataDir,
+            String dataDirMode,
+            Path cacheDir,
+            Writer outputWriter,
+            Consumer<String> notificationSink,
+            long progressThrottleMs,
+            Supplier<TransactionCommitter.OperationHook> commitOperationHookSupplier,
+            Runnable preDownloadTestHook
+    ) {
+        this.sidecarVersion = Objects.requireNonNull(sidecarVersion, "sidecarVersion");
+        this.dataDir = Objects.requireNonNull(dataDir, "dataDir").toAbsolutePath().normalize();
+        this.dataDirMode = Objects.requireNonNull(dataDirMode, "dataDirMode");
+        this.cacheDir = Objects.requireNonNull(cacheDir, "cacheDir").toAbsolutePath().normalize();
+        this.outputWriter = outputWriter;
+        this.notificationSink = notificationSink;
+
+        SourceStore store = new SourceStore(this.dataDir);
+        SignatureChainVerifier verifier = new SignatureChainVerifier();
+        Clock clock = Clock.systemUTC();
+
+        this.syncService = new SyncService(
+                store,
+                verifier,
+                clock,
+                this::emitNotification,
+                progressThrottleMs,
+                commitOperationHookSupplier,
+                preDownloadTestHook
+        );
+        this.sourceService = new SourceService(
+                store,
+                verifier,
+                clock,
+                this.syncService::isStageBusy,
+                this.syncService::clearStageError,
+                this.syncService::removeStageRuntimeState
+        );
+    }
+
+    public SyncService syncService() {
+        return syncService;
     }
 
     public record DispatchOutcome(String responseJson, boolean shouldShutdown) {
+    }
+
+    /**
+     * Atomically writes a single NDJSON line to the bound output stream and flushes under {@link #outputLock}.
+     */
+    public void writeRawLine(String jsonLine) {
+        if (jsonLine == null) {
+            return;
+        }
+        synchronized (outputLock) {
+            if (outputWriter != null) {
+                try {
+                    outputWriter.write(jsonLine);
+                    outputWriter.write('\n');
+                    outputWriter.flush();
+                } catch (IOException e) {
+                    System.err.println("[chiffon-sidecar] Failed to write NDJSON line: " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    /**
+     * Formats and atomically writes a JSON-RPC 2.0 notification ({@code event.*}) under {@link #outputLock}.
+     */
+    public void emitNotification(String method, JsonObject params) {
+        Objects.requireNonNull(method, "method");
+        JsonObject notification = new JsonObject();
+        notification.addProperty("jsonrpc", JSONRPC_VERSION);
+        notification.addProperty("method", method);
+        notification.add("params", params == null ? new JsonObject() : params);
+        String line = gson.toJson(notification);
+        synchronized (outputLock) {
+            if (outputWriter != null) {
+                try {
+                    outputWriter.write(line);
+                    outputWriter.write('\n');
+                    outputWriter.flush();
+                } catch (IOException e) {
+                    System.err.println("[chiffon-sidecar] Failed to write notification " + method + ": " + e.getMessage());
+                }
+            }
+            if (notificationSink != null) {
+                notificationSink.accept(line);
+            }
+        }
+    }
+
+    /**
+     * Dispatches an incoming NDJSON line and atomically writes its response (if any) to the output stream.
+     *
+     * @return {@code true} if {@code system.shutdown} was requested
+     */
+    public boolean processLine(String line) {
+        DispatchOutcome outcome = handleLine(line);
+        if (outcome.responseJson() != null) {
+            writeRawLine(outcome.responseJson());
+        }
+        return outcome.shouldShutdown();
+    }
+
+    /**
+     * Marks shutdown and requests cancellation on all active tasks (respecting {@code COMMITTING}).
+     */
+    public void initiateShutdown() {
+        syncService.initiateShutdown();
+    }
+
+    /**
+     * Waits up to {@code timeoutMs} milliseconds for in-flight tasks to finish rollback or commit.
+     */
+    public boolean awaitShutdown(long timeoutMs) {
+        return syncService.awaitShutdown(timeoutMs);
     }
 
     public DispatchOutcome handleLine(String line) {
@@ -139,6 +290,18 @@ public final class JsonRpcServer {
                 case "source.remove" -> new DispatchOutcome(
                         isNotification ? null : resultJson(id, handleSourceRemove(params)),
                         false);
+                case "sync.plan" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleSyncPlan(params)),
+                        false);
+                case "sync.setOptionalSelections" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleSyncSetOptionalSelections(params)),
+                        false);
+                case "sync.apply" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleSyncApply(params)),
+                        false);
+                case "sync.cancel" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleSyncCancel(params)),
+                        false);
                 default -> new DispatchOutcome(
                         isNotification ? null : errorJson(id, RpcErrorCode.METHOD_NOT_FOUND, "Method not found: " + method, null),
                         false);
@@ -192,11 +355,12 @@ public final class JsonRpcServer {
         result.addProperty("data_dir", dataDir.toString());
         result.addProperty("data_dir_mode", dataDirMode);
         result.add("stages", toStagesJsonArray(stages));
-        result.add("active_tasks", new JsonArray());
+        result.add("active_tasks", syncService.snapshotActiveTasks());
         return result;
     }
 
     private JsonObject handleShutdown() {
+        syncService.initiateShutdown();
         JsonObject result = new JsonObject();
         result.addProperty("shutting_down", true);
         return result;
@@ -259,10 +423,46 @@ public final class JsonRpcServer {
         ));
     }
 
-    private static JsonArray toStagesJsonArray(List<SourceRecord> stages) {
+    private JsonObject handleSyncPlan(JsonObject params) {
+        String stageId = requireStringParam(params, "stage_id");
+        int timeoutMs = optionalIntParam(params, "timeout_ms", SyncService.DEFAULT_TIMEOUT_MS);
+        return syncService.plan(new SyncService.PlanRequest(stageId, timeoutMs));
+    }
+
+    private JsonObject handleSyncSetOptionalSelections(JsonObject params) {
+        String stageId = requireStringParam(params, "stage_id");
+        Map<String, Boolean> selections = requireBooleanMapParam(params, "selections");
+        boolean replaceAll = optionalBooleanParam(params, "replace_all", false);
+        return syncService.setOptionalSelections(new SyncService.SetOptionalSelectionsRequest(
+                stageId,
+                selections,
+                replaceAll
+        ));
+    }
+
+    private JsonObject handleSyncApply(JsonObject params) {
+        String stageId = requireStringParam(params, "stage_id");
+        String expectedVersion = optionalStringParam(params, "expected_version");
+        boolean allowOptionalPrompt = optionalBooleanParam(params, "allow_optional_prompt", false);
+        int timeoutMs = optionalIntParam(params, "timeout_ms", SyncService.DEFAULT_TIMEOUT_MS);
+        return syncService.apply(new SyncService.ApplyRequest(
+                stageId,
+                expectedVersion,
+                allowOptionalPrompt,
+                timeoutMs
+        ));
+    }
+
+    private JsonObject handleSyncCancel(JsonObject params) {
+        String taskId = requireStringParam(params, "task_id");
+        return syncService.cancel(taskId);
+    }
+
+    private JsonArray toStagesJsonArray(List<SourceRecord> stages) {
         JsonArray arr = new JsonArray();
         for (SourceRecord stage : stages) {
-            arr.add(stage.toJsonObject(true));
+            SyncService.StageRuntimeState runtime = syncService.getStageRuntimeState(stage.stageId());
+            arr.add(stage.toJsonObject(runtime.state(), runtime.lastErrorCopy()));
         }
         return arr;
     }
@@ -329,6 +529,29 @@ public final class JsonRpcServer {
         } catch (NumberFormatException e) {
             throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Parameter '" + key + "' must be an integer", e);
         }
+    }
+
+    private static Map<String, Boolean> requireBooleanMapParam(JsonObject params, String key) {
+        JsonElement el = params.get(key);
+        if (el == null || el.isJsonNull()) {
+            throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Missing required object parameter '" + key + "'");
+        }
+        if (!el.isJsonObject()) {
+            throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Parameter '" + key + "' must be a JSON object mapping group IDs to booleans");
+        }
+        JsonObject obj = el.getAsJsonObject();
+        Map<String, Boolean> result = new LinkedHashMap<>();
+        for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
+            JsonElement val = entry.getValue();
+            if (val == null || !val.isJsonPrimitive() || !val.getAsJsonPrimitive().isBoolean()) {
+                throw new RpcException(
+                        RpcErrorCode.INVALID_PARAMS,
+                        "Parameter '" + key + "." + entry.getKey() + "' must be a boolean"
+                );
+            }
+            result.put(entry.getKey(), val.getAsBoolean());
+        }
+        return result;
     }
 
     private String resultJson(JsonElement id, JsonObject result) {

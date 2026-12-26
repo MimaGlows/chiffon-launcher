@@ -51,6 +51,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Implements {@code source.inspect}, {@code source.trust}, {@code source.list}, and {@code source.remove}
@@ -72,15 +74,36 @@ public final class SourceService {
     private final SourceStore store;
     private final SignatureChainVerifier chainVerifier;
     private final Clock clock;
+    private final Predicate<String> stageBusyChecker;
+    private final Consumer<String> onStageTrusted;
+    private final Consumer<String> onStageRemoved;
 
     public SourceService(SourceStore store) {
-        this(store, new SignatureChainVerifier(), Clock.systemUTC());
+        this(store, new SignatureChainVerifier(), Clock.systemUTC(), stageId -> false, stageId -> {}, stageId -> {});
     }
 
     public SourceService(SourceStore store, SignatureChainVerifier chainVerifier, Clock clock) {
+        this(store, chainVerifier, clock, stageId -> false, stageId -> {}, stageId -> {});
+    }
+
+    public SourceService(
+            SourceStore store,
+            SignatureChainVerifier chainVerifier,
+            Clock clock,
+            Predicate<String> stageBusyChecker,
+            Consumer<String> onStageTrusted,
+            Consumer<String> onStageRemoved
+    ) {
         this.store = Objects.requireNonNull(store, "store");
         this.chainVerifier = Objects.requireNonNull(chainVerifier, "chainVerifier");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.stageBusyChecker = stageBusyChecker != null ? stageBusyChecker : stageId -> false;
+        this.onStageTrusted = onStageTrusted != null ? onStageTrusted : stageId -> {};
+        this.onStageRemoved = onStageRemoved != null ? onStageRemoved : stageId -> {};
+    }
+
+    public SourceStore store() {
+        return store;
     }
 
     public record InspectRequest(
@@ -180,6 +203,10 @@ public final class SourceService {
                 : null;
         validateTimeout(request.timeoutMs());
 
+        if (requestedStageId != null && stageBusyChecker.test(requestedStageId)) {
+            throw stageBusyException(requestedStageId);
+        }
+
         // Always re-fetch and re-verify before trusting (prevents stale inspection data)
         VerifiedManifestBundle bundle = fetchAndVerifyRelease(releaseUri, publicKey, request.timeoutMs());
         TrustedKey signingKey = bundle.verifiedRelease().signingKey();
@@ -195,15 +222,20 @@ public final class SourceService {
             );
         }
 
-        SourceRecord persistedRecord;
-        String trustStatus;
-        synchronized (store) {
+        record TrustPersistResult(SourceRecord record, String trustStatus) {
+        }
+
+        TrustPersistResult persisted = store.withWriteLock(() -> {
             List<SourceRecord> existingRecords = store.loadAll();
             Optional<SourceRecord> existingByPackOpt = findByPackId(existingRecords, bundle.packId());
             SourceRecord existing = existingByPackOpt.orElse(null);
 
+            if (existing != null && stageBusyChecker.test(existing.stageId())) {
+                throw stageBusyException(existing.stageId());
+            }
+
             TrustEvaluationOutcome trustOutcome = evaluateTrustWithCore(bundle.verifiedRelease(), releaseUri, existing);
-            trustStatus = trustOutcome.trustStatus();
+            String trustStatus = trustOutcome.trustStatus();
 
             if (TRUST_KEY_ROTATED.equals(trustStatus) && !request.allowKeyRotation()) {
                 JsonObject details = new JsonObject();
@@ -221,11 +253,15 @@ public final class SourceService {
             Set<String> occupiedStageIds = collectStageIds(existingRecords);
             String nowIso = Instant.now(clock).toString();
             ReleaseManifest manifest = bundle.verifiedRelease().manifest();
+            SourceRecord persistedRecord;
 
             if (existing == null) {
                 String targetStageId = requestedStageId != null
                         ? requestedStageId
                         : SourceValidators.suggestStageId(bundle.packId(), occupiedStageIds);
+                if (stageBusyChecker.test(targetStageId)) {
+                    throw stageBusyException(targetStageId);
+                }
                 if (occupiedStageIds.contains(targetStageId)) {
                     JsonObject details = new JsonObject();
                     details.addProperty("stage_id", targetStageId);
@@ -324,11 +360,14 @@ public final class SourceService {
                         e
                 );
             }
-        }
+            return new TrustPersistResult(persistedRecord, trustStatus);
+        });
+
+        onStageTrusted.accept(persisted.record().stageId());
 
         JsonObject result = new JsonObject();
-        result.addProperty("trust_status", trustStatus);
-        result.add("stage", persistedRecord.toJsonObject(true));
+        result.addProperty("trust_status", persisted.trustStatus());
+        result.add("stage", persisted.record().toJsonObject(true));
         return result;
     }
 
@@ -344,7 +383,10 @@ public final class SourceService {
         Objects.requireNonNull(request, "request");
         String stageId = SourceValidators.validateStageId(request.stageId());
 
-        synchronized (store) {
+        JsonObject result = store.withWriteLock(() -> {
+            if (stageBusyChecker.test(stageId)) {
+                throw stageBusyException(stageId);
+            }
             List<SourceRecord> existingRecords = store.loadAll();
             boolean found = false;
             List<SourceRecord> remaining = new ArrayList<>(existingRecords.size());
@@ -383,13 +425,26 @@ public final class SourceService {
                 deletedInstanceFiles = deleteDirectoryRecursivelyIfPresent(instancesRoot, instanceDir);
             }
 
-            JsonObject result = new JsonObject();
-            result.addProperty("removed", true);
-            result.addProperty("stage_id", stageId);
-            result.addProperty("deleted_instance_files", deletedInstanceFiles);
-            result.addProperty("deleted_stage_cache", deletedStageCache);
-            return result;
-        }
+            JsonObject out = new JsonObject();
+            out.addProperty("removed", true);
+            out.addProperty("stage_id", stageId);
+            out.addProperty("deleted_instance_files", deletedInstanceFiles);
+            out.addProperty("deleted_stage_cache", deletedStageCache);
+            return out;
+        });
+
+        onStageRemoved.accept(stageId);
+        return result;
+    }
+
+    private static RpcException stageBusyException(String stageId) {
+        JsonObject details = new JsonObject();
+        details.addProperty("stage_id", stageId);
+        return new RpcException(
+                RpcErrorCode.STAGE_BUSY,
+                "Stage '" + stageId + "' is currently syncing",
+                details
+        );
     }
 
     private record VerifiedManifestBundle(
