@@ -1,1 +1,52 @@
 @import "tailwindcss";
+
+:root {
+  --stage-accent: #4f8ef7;
+  --stage-accent-rgb: 79, 142, 247;
+  --stage-accent-fg: #090c10;
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: #090c11;
+  color: #f4f4f5;
+  font-family:
+    "Segoe UI", "SF Pro Display", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Microsoft YaHei UI", sans-serif;
+}
+
+/* Subtle dark scrollbars for stage cards, drawers, and legal texts */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
