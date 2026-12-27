@@ -12,14 +12,26 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "Chiffon Launcher",
-        "width": 960,
-        "height": 640,
-        "resizable": true
+        "width": 1200,
+        "height": 740,
+        "minWidth": 960,
+        "minHeight": 620,
+        "resizable": true,
+        "shadow": true,
+        "decorations": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "visible": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost https://asset.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+      "assetProtocol": {
+        "enable": true,
+        "scope": []
+      }
     }
   },
   "bundle": {
