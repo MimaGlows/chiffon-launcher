@@ -95,6 +95,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -114,23 +115,31 @@ import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 /**
- * Single-source synchronization orchestrator for M1.3 implementing {@code sync.plan},
+ * Multi-source synchronization orchestrator for M1.3 / M1.4 implementing {@code sync.plan},
  * {@code sync.setOptionalSelections}, {@code sync.apply}, {@code sync.cancel},
  * three-stage cancellation, {@link ProgressThrottler} integration, per-stage mutex,
- * M1.3 global concurrency cap (1), and graceful shutdown coordination.
+ * bounded cross-source concurrency (default 2, clamped 1..4) with FIFO {@code QUEUED} queue (max 32),
+ * per-task download concurrency budgeting, and graceful shutdown coordination.
  */
 public final class SyncService {
     public static final int DEFAULT_TIMEOUT_MS = SourceService.DEFAULT_TIMEOUT_MS;
     public static final int MAX_TIMEOUT_MS = SourceService.MAX_TIMEOUT_MS;
-    public static final int MAX_CONCURRENT_SYNCS_M1_3 = 1;
+    public static final int MIN_MAX_CONCURRENT_SYNCS = 1;
+    public static final int DEFAULT_MAX_CONCURRENT_SYNCS = 2;
+    public static final int MAX_MAX_CONCURRENT_SYNCS = 4;
+    public static final int DEFAULT_MAX_QUEUED_SYNCS = 32;
+    public static final int GLOBAL_DOWNLOAD_CONCURRENCY_BUDGET = 24;
+    public static final int MIN_PER_TASK_DOWNLOAD_CONCURRENCY = 4;
     public static final long DEFAULT_SHUTDOWN_WAIT_MS = 3_000L;
 
+    public static final String STATUS_QUEUED = "QUEUED";
     public static final String STATUS_RUNNING = "RUNNING";
     public static final String STATUS_CANCELLING = "CANCELLING";
     public static final String STATUS_COMPLETED = "COMPLETED";
     public static final String STATUS_CANCELLED = "CANCELLED";
     public static final String STATUS_FAILED = "FAILED";
 
+    public static final String PHASE_QUEUED = "QUEUED";
     public static final String PHASE_PREPARING = "PREPARING";
     public static final String PHASE_DOWNLOADING = "DOWNLOADING";
     public static final String PHASE_VERIFYING = "VERIFYING";
@@ -150,12 +159,18 @@ public final class SyncService {
     private final long progressThrottleMs;
     private final Supplier<TransactionCommitter.OperationHook> commitOperationHookSupplier;
     private final Runnable preDownloadTestHook;
+    private final int maxConcurrentSyncs;
+    private final int maxQueuedSyncs;
+    private final int perTaskDownloadConcurrency;
 
     private final ScheduledExecutorService throttlerScheduler;
 
     private final Object managerLock = new Object();
     private final Map<String, ActiveSyncTask> activeByStage = new LinkedHashMap<>();
     private final Map<String, ActiveSyncTask> activeByTaskId = new LinkedHashMap<>();
+    private final Map<String, ActiveSyncTask> runningByTaskId = new LinkedHashMap<>();
+    private final List<ActiveSyncTask> queuedTasks = new ArrayList<>();
+    private final AtomicLong taskCreationOrder = new AtomicLong(0L);
     private final ConcurrentHashMap<String, StageRuntimeState> stageRuntimeStates = new ConcurrentHashMap<>();
     private volatile boolean shuttingDown;
 
@@ -214,6 +229,30 @@ public final class SyncService {
             Supplier<TransactionCommitter.OperationHook> commitOperationHookSupplier,
             Runnable preDownloadTestHook
     ) {
+        this(
+                store,
+                chainVerifier,
+                clock,
+                notificationEmitter,
+                progressThrottleMs,
+                commitOperationHookSupplier,
+                preDownloadTestHook,
+                DEFAULT_MAX_CONCURRENT_SYNCS,
+                DEFAULT_MAX_QUEUED_SYNCS
+        );
+    }
+
+    public SyncService(
+            SourceStore store,
+            SignatureChainVerifier chainVerifier,
+            Clock clock,
+            BiConsumer<String, JsonObject> notificationEmitter,
+            long progressThrottleMs,
+            Supplier<TransactionCommitter.OperationHook> commitOperationHookSupplier,
+            Runnable preDownloadTestHook,
+            int maxConcurrentSyncs,
+            int maxQueuedSyncs
+    ) {
         this.store = Objects.requireNonNull(store, "store");
         this.chainVerifier = Objects.requireNonNull(chainVerifier, "chainVerifier");
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -223,11 +262,42 @@ public final class SyncService {
                 ? commitOperationHookSupplier
                 : () -> TransactionCommitter.OperationHook.NO_OP;
         this.preDownloadTestHook = preDownloadTestHook;
+        this.maxConcurrentSyncs = clampMaxConcurrentSyncs(maxConcurrentSyncs);
+        this.maxQueuedSyncs = maxQueuedSyncs > 0 ? maxQueuedSyncs : DEFAULT_MAX_QUEUED_SYNCS;
+        this.perTaskDownloadConcurrency = computePerTaskDownloadConcurrency(this.maxConcurrentSyncs);
         this.throttlerScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "chiffon-progress-throttler");
             t.setDaemon(true);
             return t;
         });
+    }
+
+    public static int clampMaxConcurrentSyncs(int requested) {
+        return Math.max(MIN_MAX_CONCURRENT_SYNCS, Math.min(MAX_MAX_CONCURRENT_SYNCS, requested));
+    }
+
+    /**
+     * Computes per-task {@link DownloadConfig#concurrency()} from the cross-source concurrency limit:
+     * {@code floor(24 / maxConcurrentSyncs)}, floor-clamped to {@value #MIN_PER_TASK_DOWNLOAD_CONCURRENCY}
+     * and ceiling-clamped to {@link UpdaterConfig#MAX_CONCURRENCY} (8), keeping total download concurrency
+     * in {@code 16..24} for {@code maxConcurrentSyncs} in {@code 2..4}.
+     */
+    public static int computePerTaskDownloadConcurrency(int maxConcurrentSyncs) {
+        int clampedSyncs = clampMaxConcurrentSyncs(maxConcurrentSyncs);
+        int budget = Math.max(MIN_PER_TASK_DOWNLOAD_CONCURRENCY, GLOBAL_DOWNLOAD_CONCURRENCY_BUDGET / clampedSyncs);
+        return Math.min(UpdaterConfig.MAX_CONCURRENCY, budget);
+    }
+
+    public int maxConcurrentSyncs() {
+        return maxConcurrentSyncs;
+    }
+
+    public int maxQueuedSyncs() {
+        return maxQueuedSyncs;
+    }
+
+    public int perTaskDownloadConcurrency() {
+        return perTaskDownloadConcurrency;
     }
 
     public boolean isShuttingDown() {
@@ -269,28 +339,58 @@ public final class SyncService {
     }
 
     public JsonArray snapshotActiveTasks() {
-        List<ActiveSyncTask> snapshot;
+        List<ActiveSyncTask> runningSnapshot;
+        List<ActiveSyncTask> queuedSnapshot;
         synchronized (managerLock) {
-            snapshot = new ArrayList<>(activeByTaskId.values());
+            runningSnapshot = new ArrayList<>(runningByTaskId.values());
+            queuedSnapshot = new ArrayList<>(queuedTasks);
         }
+        runningSnapshot.sort(Comparator
+                .comparing((ActiveSyncTask t) -> t.startedAtSnapshot(), Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparingLong(t -> t.createdOrder));
+
         JsonArray arr = new JsonArray();
-        for (ActiveSyncTask task : snapshot) {
-            arr.add(task.toActiveTaskJson());
+        for (ActiveSyncTask task : runningSnapshot) {
+            arr.add(task.toActiveTaskJson(null));
+        }
+        for (int i = 0; i < queuedSnapshot.size(); i++) {
+            arr.add(queuedSnapshot.get(i).toActiveTaskJson(i + 1));
         }
         return arr;
     }
 
     /**
      * Marks the service as shutting down, rejecting new {@code sync.plan} and {@code sync.apply} calls
-     * with {@code SHUTTING_DOWN}, and triggers cancellation for all in-flight tasks (respecting {@code COMMITTING}).
+     * with {@code SHUTTING_DOWN}, immediately draining and cancelling all {@code QUEUED} tasks first,
+     * and then triggering cancellation for all running in-flight tasks (respecting {@code COMMITTING}).
      */
     public void initiateShutdown() {
-        List<ActiveSyncTask> tasksToCancel;
+        List<ActiveSyncTask> cancelledQueued;
+        List<ActiveSyncTask> runningToCancel;
+        Instant cancelledAt = Instant.now(clock);
         synchronized (managerLock) {
             shuttingDown = true;
-            tasksToCancel = new ArrayList<>(activeByTaskId.values());
+            cancelledQueued = new ArrayList<>(queuedTasks);
+            queuedTasks.clear();
+            for (ActiveSyncTask qTask : cancelledQueued) {
+                activeByTaskId.remove(qTask.taskId);
+                if (activeByStage.get(qTask.stageId) == qTask) {
+                    activeByStage.remove(qTask.stageId);
+                }
+                stageRuntimeStates.put(qTask.stageId, StageRuntimeState.IDLE);
+                synchronized (qTask.stateLock) {
+                    qTask.status = STATUS_CANCELLED;
+                    qTask.cancellable = false;
+                }
+                qTask.throttler.close();
+            }
+            runningToCancel = new ArrayList<>(runningByTaskId.values());
+            managerLock.notifyAll();
         }
-        for (ActiveSyncTask task : tasksToCancel) {
+        for (ActiveSyncTask qTask : cancelledQueued) {
+            emitQueuedTaskCancelled(qTask, cancelledAt);
+        }
+        for (ActiveSyncTask task : runningToCancel) {
             cancelTaskInternal(task);
         }
     }
@@ -338,7 +438,7 @@ public final class SyncService {
         URI releaseUri = SourceValidators.validateSourceUrl(record.releaseUrl(), "release_url");
         PublicKey pinnedKey = decodePinnedPublicKey(record.publicKey());
 
-        DownloadConfig downloadConfig = createDownloadConfig(request.timeoutMs(), true);
+        DownloadConfig downloadConfig = createDownloadConfig(request.timeoutMs(), true, perTaskDownloadConcurrency);
         UrlValidator urlValidator = buildSyncUrlValidator(releaseUri);
         try (DownloadEngine downloadEngine = new DownloadEngine(downloadConfig, urlValidator)) {
             VerifiedRelease verifiedRelease = fetchAndVerifyRelease(
@@ -526,7 +626,8 @@ public final class SyncService {
     }
 
     /**
-     * Starts an asynchronous single-source sync task and immediately returns the task descriptor.
+     * Starts an asynchronous sync task (or enqueues it in FIFO order when all concurrent slots are busy)
+     * and immediately returns the task descriptor.
      */
     public JsonObject apply(ApplyRequest request) {
         Objects.requireNonNull(request, "request");
@@ -538,57 +639,120 @@ public final class SyncService {
                 : null;
 
         SourceRecord record = requireSourceRecord(stageId);
+        PendingApplySpec applySpec = new PendingApplySpec(record, expectedVersion, request.allowOptionalPrompt(), request.timeoutMs());
 
         ActiveSyncTask task;
+        boolean startedImmediately;
+        Integer queuePosition;
+        Instant queuedAt;
+        Instant startedAt;
+        Thread workerToStart = null;
+
         synchronized (managerLock) {
             ensureNotShuttingDown();
             if (activeByStage.containsKey(stageId)) {
                 throw stageBusyException(stageId);
             }
-            if (activeByTaskId.size() >= MAX_CONCURRENT_SYNCS_M1_3) {
-                JsonObject details = new JsonObject();
-                details.addProperty("max_concurrent", MAX_CONCURRENT_SYNCS_M1_3);
-                JsonArray activeIds = new JsonArray();
-                for (String activeTaskId : activeByTaskId.keySet()) {
-                    activeIds.add(activeTaskId);
-                }
-                details.add("active_task_ids", activeIds);
-                throw new RpcException(
-                        RpcErrorCode.SYNC_CONCURRENCY_LIMIT,
-                        "Global sync concurrency limit (" + MAX_CONCURRENT_SYNCS_M1_3 + ") reached",
-                        details
-                );
-            }
 
+            queuedAt = Instant.now(clock);
             String taskId = "sync-" + UUID.randomUUID();
-            Instant startedAt = Instant.now(clock);
-            task = new ActiveSyncTask(taskId, stageId, startedAt, this::emitProgressNotification, throttlerScheduler, progressThrottleMs);
-            activeByStage.put(stageId, task);
-            activeByTaskId.put(taskId, task);
-            stageRuntimeStates.put(stageId, StageRuntimeState.syncing());
+            long order = taskCreationOrder.incrementAndGet();
 
-            Thread worker = new Thread(
-                    () -> runSyncTask(task, record, expectedVersion, request.allowOptionalPrompt(), request.timeoutMs()),
-                    "chiffon-sync-" + taskId
-            );
-            worker.setDaemon(true);
-            task.bindWorkerThread(worker);
-            worker.start();
+            if (runningByTaskId.size() < maxConcurrentSyncs) {
+                startedImmediately = true;
+                startedAt = queuedAt;
+                queuePosition = null;
+                task = new ActiveSyncTask(
+                        taskId,
+                        stageId,
+                        order,
+                        queuedAt,
+                        startedAt,
+                        STATUS_RUNNING,
+                        PHASE_PREPARING,
+                        applySpec,
+                        this::emitProgressNotification,
+                        throttlerScheduler,
+                        progressThrottleMs
+                );
+                activeByStage.put(stageId, task);
+                activeByTaskId.put(taskId, task);
+                runningByTaskId.put(taskId, task);
+                stageRuntimeStates.put(stageId, StageRuntimeState.syncing());
+
+                workerToStart = createWorkerThread(task, true);
+                task.bindWorkerThread(workerToStart);
+            } else {
+                if (queuedTasks.size() >= maxQueuedSyncs) {
+                    JsonObject details = new JsonObject();
+                    details.addProperty("max_concurrent", maxConcurrentSyncs);
+                    details.addProperty("max_queued", maxQueuedSyncs);
+                    details.addProperty("running_count", runningByTaskId.size());
+                    details.addProperty("queued_count", queuedTasks.size());
+                    JsonArray activeIds = new JsonArray();
+                    for (String activeTaskId : activeByTaskId.keySet()) {
+                        activeIds.add(activeTaskId);
+                    }
+                    details.add("active_task_ids", activeIds);
+                    throw new RpcException(
+                            RpcErrorCode.SYNC_CONCURRENCY_LIMIT,
+                            "Global sync queue limit (" + maxQueuedSyncs + ") reached with "
+                                    + maxConcurrentSyncs + " concurrent sync(s) active",
+                            details
+                    );
+                }
+
+                startedImmediately = false;
+                startedAt = null;
+                task = new ActiveSyncTask(
+                        taskId,
+                        stageId,
+                        order,
+                        queuedAt,
+                        null,
+                        STATUS_QUEUED,
+                        PHASE_QUEUED,
+                        applySpec,
+                        this::emitProgressNotification,
+                        throttlerScheduler,
+                        progressThrottleMs
+                );
+                activeByStage.put(stageId, task);
+                activeByTaskId.put(taskId, task);
+                queuedTasks.add(task);
+                queuePosition = queuedTasks.size();
+                stageRuntimeStates.put(stageId, StageRuntimeState.syncing());
+            }
+        }
+
+        if (workerToStart != null) {
+            workerToStart.start();
         }
 
         JsonObject result = new JsonObject();
         result.addProperty("task_id", task.taskId);
         result.addProperty("type", "sync");
         result.addProperty("stage_id", stageId);
-        result.addProperty("status", STATUS_RUNNING);
-        result.addProperty("phase", PHASE_PREPARING);
+        result.addProperty("status", startedImmediately ? STATUS_RUNNING : STATUS_QUEUED);
+        result.addProperty("phase", startedImmediately ? PHASE_PREPARING : PHASE_QUEUED);
         result.addProperty("cancellable", true);
-        result.addProperty("started_at", task.startedAt.toString());
+        if (queuePosition == null) {
+            result.add("queue_position", JsonNull.INSTANCE);
+        } else {
+            result.addProperty("queue_position", queuePosition);
+        }
+        result.addProperty("queued_at", queuedAt.toString());
+        if (startedAt == null) {
+            result.add("started_at", JsonNull.INSTANCE);
+        } else {
+            result.addProperty("started_at", startedAt.toString());
+        }
         return result;
     }
 
     /**
-     * Three-stage cancellation entry point keyed by {@code task_id}.
+     * Three-stage cancellation entry point keyed by {@code task_id}, with immediate cancellation
+     * and {@code event.taskFinished(CANCELLED)} emission when targeting a {@code QUEUED} task.
      */
     public JsonObject cancel(String rawTaskId) {
         if (rawTaskId == null || rawTaskId.isBlank()) {
@@ -596,19 +760,73 @@ public final class SyncService {
         }
         String taskId = rawTaskId.trim();
         ActiveSyncTask task;
+        boolean cancelledFromQueue = false;
+        Instant cancelledAt = null;
+
         synchronized (managerLock) {
             task = activeByTaskId.get(taskId);
+            if (task == null) {
+                JsonObject details = new JsonObject();
+                details.addProperty("task_id", taskId);
+                throw new RpcException(
+                        RpcErrorCode.TASK_NOT_FOUND,
+                        "No active sync task found with task_id '" + taskId + "'",
+                        details
+                );
+            }
+            int queueIdx = queuedTasks.indexOf(task);
+            if (queueIdx >= 0) {
+                queuedTasks.remove(queueIdx);
+                activeByTaskId.remove(task.taskId);
+                if (activeByStage.get(task.stageId) == task) {
+                    activeByStage.remove(task.stageId);
+                }
+                stageRuntimeStates.put(task.stageId, StageRuntimeState.IDLE);
+                synchronized (task.stateLock) {
+                    task.status = STATUS_CANCELLED;
+                    task.cancellable = false;
+                }
+                task.throttler.close();
+                cancelledFromQueue = true;
+                cancelledAt = Instant.now(clock);
+                managerLock.notifyAll();
+            }
         }
-        if (task == null) {
-            JsonObject details = new JsonObject();
-            details.addProperty("task_id", taskId);
-            throw new RpcException(
-                    RpcErrorCode.TASK_NOT_FOUND,
-                    "No active sync task found with task_id '" + taskId + "'",
-                    details
-            );
+
+        if (cancelledFromQueue) {
+            emitQueuedTaskCancelled(task, cancelledAt);
+            JsonObject out = new JsonObject();
+            out.addProperty("task_id", task.taskId);
+            out.addProperty("accepted", true);
+            out.addProperty("already_cancelling", false);
+            out.addProperty("status", STATUS_CANCELLED);
+            out.addProperty("phase", PHASE_QUEUED);
+            return out;
         }
         return cancelTaskInternal(task);
+    }
+
+    private void emitQueuedTaskCancelled(ActiveSyncTask task, Instant finishedAt) {
+        JsonObject finishedParams = new JsonObject();
+        finishedParams.addProperty("task_id", task.taskId);
+        finishedParams.addProperty("stage_id", task.stageId);
+        finishedParams.addProperty("type", "sync");
+        finishedParams.addProperty("status", STATUS_CANCELLED);
+        finishedParams.addProperty("stage_state", SourceRecord.STATE_IDLE);
+        finishedParams.addProperty("finished_at", finishedAt.toString());
+        finishedParams.addProperty("duration_ms", 0L);
+        finishedParams.add("result", JsonNull.INSTANCE);
+        finishedParams.add("error", JsonNull.INSTANCE);
+        notificationEmitter.accept("event.taskFinished", finishedParams);
+    }
+
+    private Thread createWorkerThread(ActiveSyncTask task, boolean emitInitialProgressInWorker) {
+        Thread worker = new Thread(
+                () -> runSyncTask(task, task.pendingApply, emitInitialProgressInWorker),
+                "chiffon-sync-" + task.taskId
+        );
+        worker.setDaemon(true);
+        return worker;
     }
 
     private JsonObject cancelTaskInternal(ActiveSyncTask task) {
@@ -662,11 +880,14 @@ public final class SyncService {
 
     private void runSyncTask(
             ActiveSyncTask task,
-            SourceRecord record,
-            String expectedVersion,
-            boolean allowOptionalPrompt,
-            int timeoutMs
+            PendingApplySpec spec,
+            boolean emitInitialProgress
     ) {
+        SourceRecord record = spec.record();
+        String expectedVersion = spec.expectedVersion();
+        boolean allowOptionalPrompt = spec.allowOptionalPrompt();
+        int timeoutMs = spec.timeoutMs();
+
         long startNanos = System.nanoTime();
         Path instanceDir = resolveInstanceDir(task.stageId);
         ProgressTracker progressTracker = new ProgressTracker();
@@ -683,8 +904,10 @@ public final class SyncService {
         boolean shouldPersistSourceMetadata = false;
 
         try {
-            // Emit initial PREPARING progress immediately
-            task.throttler.submit(task.snapshotPayload());
+            // Emit initial PREPARING progress immediately if not already emitted upon dequeue
+            if (emitInitialProgress) {
+                task.throttler.submit(task.snapshotPayload());
+            }
 
             progressSubscription = progressTracker.subscribe(snapshot -> onCoreProgress(task, snapshot));
 
@@ -695,7 +918,7 @@ public final class SyncService {
             URI releaseUri = SourceValidators.validateSourceUrl(record.releaseUrl(), "release_url");
             PublicKey pinnedKey = decodePinnedPublicKey(record.publicKey());
             UrlValidator urlValidator = buildSyncUrlValidator(releaseUri);
-            DownloadConfig downloadConfig = createDownloadConfig(timeoutMs, false);
+            DownloadConfig downloadConfig = createDownloadConfig(timeoutMs, false, perTaskDownloadConcurrency);
 
             downloadEngine = new DownloadEngine(downloadConfig, urlValidator);
             boolean alreadyCancelling;
@@ -758,7 +981,7 @@ public final class SyncService {
                     PlatformDetector.detectCurrent()
             );
 
-            UpdaterConfig updaterConfig = buildUpdaterConfig(record, releaseUri, verifiedRelease);
+            UpdaterConfig updaterConfig = buildUpdaterConfig(record, releaseUri, verifiedRelease, perTaskDownloadConcurrency);
             AtomicReference<List<String>> requiredOptionalGroupsRef = new AtomicReference<>(null);
 
             SyncEngine.PreDownloadHook preDownloadHook = (allResolvedFiles, desiredFiles) -> {
@@ -913,8 +1136,12 @@ public final class SyncService {
                 finalStageState = SourceRecord.STATE_IDLE;
             }
 
-            // 4. Remove from active_tasks / update stage runtime state / release locks
+            // 4. Remove from active_tasks / runningByTaskId, update stage runtime state, release locks,
+            //    and dequeue next FIFO queued task (if any and not shutting down).
+            ActiveSyncTask nextTask = null;
+            Thread nextWorker = null;
             synchronized (managerLock) {
+                runningByTaskId.remove(task.taskId);
                 activeByTaskId.remove(task.taskId);
                 ActiveSyncTask currentForStage = activeByStage.get(task.stageId);
                 if (currentForStage == task) {
@@ -925,10 +1152,24 @@ public final class SyncService {
                 } else {
                     stageRuntimeStates.put(task.stageId, StageRuntimeState.IDLE);
                 }
+
+                if (!shuttingDown && !queuedTasks.isEmpty() && runningByTaskId.size() < maxConcurrentSyncs) {
+                    nextTask = queuedTasks.remove(0);
+                    Instant nextStartedAt = Instant.now(clock);
+                    synchronized (nextTask.stateLock) {
+                        nextTask.status = STATUS_RUNNING;
+                        nextTask.phase = PHASE_PREPARING;
+                        nextTask.cancellable = true;
+                        nextTask.startedAt = nextStartedAt;
+                    }
+                    runningByTaskId.put(nextTask.taskId, nextTask);
+                    nextWorker = createWorkerThread(nextTask, false);
+                    nextTask.bindWorkerThread(nextWorker);
+                }
                 managerLock.notifyAll();
             }
 
-            // 5. Emit event.taskFinished (strictly last!)
+            // 5. Emit event.taskFinished for the completed task (strictly last for this task!)
             long durationMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
             JsonObject finishedParams = new JsonObject();
             finishedParams.addProperty("task_id", task.taskId);
@@ -941,6 +1182,15 @@ public final class SyncService {
             finishedParams.add("result", finalResultObj == null ? JsonNull.INSTANCE : finalResultObj);
             finishedParams.add("error", errorObj == null ? JsonNull.INSTANCE : errorObj);
             notificationEmitter.accept("event.taskFinished", finishedParams);
+
+            // 6. Immediately announce and start the dequeued FIFO task
+            if (nextTask != null && nextWorker != null) {
+                ProgressThrottler.ProgressPayload dequeuedPayload = nextTask.snapshotRunningPreparingPayloadOrNull();
+                if (dequeuedPayload != null) {
+                    nextTask.throttler.submit(dequeuedPayload);
+                }
+                nextWorker.start();
+            }
         }
     }
 
@@ -1293,7 +1543,8 @@ public final class SyncService {
     private static UpdaterConfig buildUpdaterConfig(
             SourceRecord record,
             URI releaseUri,
-            VerifiedRelease verifiedRelease
+            VerifiedRelease verifiedRelease,
+            int downloadConcurrency
     ) {
         boolean isLoopbackHttp = "http".equalsIgnoreCase(releaseUri.getScheme());
         ReleaseManifest manifest = verifiedRelease.manifest();
@@ -1304,7 +1555,7 @@ public final class SyncService {
                 List.of(verifiedRelease.signingKey()),
                 List.of(releaseUri.getHost()),
                 List.of(),
-                UpdaterConfig.DEFAULT_CONCURRENCY,
+                downloadConcurrency,
                 !manifest.optionalGroups().isEmpty(),
                 ThemeConfig.DEFAULT,
                 false,
@@ -1319,14 +1570,14 @@ public final class SyncService {
         );
     }
 
-    private static DownloadConfig createDownloadConfig(int timeoutMs, boolean isPlanOnly) {
+    private static DownloadConfig createDownloadConfig(int timeoutMs, boolean isPlanOnly, int downloadConcurrency) {
         Duration connectTimeout = Duration.ofMillis(timeoutMs);
         Duration readTimeout = Duration.ofMillis(timeoutMs);
         Duration requestTimeout = isPlanOnly
                 ? Duration.ofMillis(timeoutMs)
                 : Duration.ofMillis(Math.max((long) timeoutMs, 300_000L));
         return new DownloadConfig(
-                UpdaterConfig.DEFAULT_CONCURRENCY,
+                downloadConcurrency,
                 DownloadConfig.DEFAULT_MAX_FILE_BYTES,
                 DownloadConfig.DEFAULT_MAX_RETRIES,
                 connectTimeout,
@@ -1663,10 +1914,20 @@ public final class SyncService {
     private static final class SyncCancelledException extends RuntimeException {
     }
 
+    private record PendingApplySpec(
+            SourceRecord record,
+            String expectedVersion,
+            boolean allowOptionalPrompt,
+            int timeoutMs
+    ) {
+    }
+
     private static final class ActiveSyncTask {
         final String taskId;
         final String stageId;
-        final Instant startedAt;
+        final long createdOrder;
+        final Instant queuedAt;
+        final PendingApplySpec pendingApply;
         final Object stateLock = new Object();
         final AtomicLong sequence = new AtomicLong(0L);
         final AtomicBoolean engineClosed = new AtomicBoolean(false);
@@ -1675,8 +1936,9 @@ public final class SyncService {
         Thread workerThread;
         DownloadEngine downloadEngine;
 
-        String status = STATUS_RUNNING;
-        String phase = PHASE_PREPARING;
+        Instant startedAt;
+        String status;
+        String phase;
         boolean cancellable = true;
         int completed = 0;
         int total = 0;
@@ -1689,14 +1951,24 @@ public final class SyncService {
         ActiveSyncTask(
                 String taskId,
                 String stageId,
+                long createdOrder,
+                Instant queuedAt,
                 Instant startedAt,
+                String initialStatus,
+                String initialPhase,
+                PendingApplySpec pendingApply,
                 BiConsumer<ActiveSyncTask, ProgressThrottler.ProgressPayload> emitter,
                 ScheduledExecutorService scheduler,
                 long throttleWindowMs
         ) {
             this.taskId = taskId;
             this.stageId = stageId;
+            this.createdOrder = createdOrder;
+            this.queuedAt = queuedAt;
             this.startedAt = startedAt;
+            this.status = initialStatus;
+            this.phase = initialPhase;
+            this.pendingApply = pendingApply;
             this.throttler = new ProgressThrottler(
                     throttleWindowMs,
                     scheduler,
@@ -1717,8 +1989,23 @@ public final class SyncService {
             }
         }
 
+        Instant startedAtSnapshot() {
+            synchronized (stateLock) {
+                return startedAt;
+            }
+        }
+
         ProgressThrottler.ProgressPayload snapshotPayload() {
             synchronized (stateLock) {
+                return snapshotPayloadLocked();
+            }
+        }
+
+        ProgressThrottler.ProgressPayload snapshotRunningPreparingPayloadOrNull() {
+            synchronized (stateLock) {
+                if (!STATUS_RUNNING.equals(status)) {
+                    return null;
+                }
                 return snapshotPayloadLocked();
             }
         }
@@ -1738,7 +2025,7 @@ public final class SyncService {
             );
         }
 
-        JsonObject toActiveTaskJson() {
+        JsonObject toActiveTaskJson(Integer queuePosition) {
             synchronized (stateLock) {
                 JsonObject obj = new JsonObject();
                 obj.addProperty("task_id", taskId);
@@ -1747,7 +2034,17 @@ public final class SyncService {
                 obj.addProperty("status", status);
                 obj.addProperty("phase", phase);
                 obj.addProperty("cancellable", cancellable);
-                obj.addProperty("started_at", startedAt.toString());
+                if (queuePosition == null) {
+                    obj.add("queue_position", JsonNull.INSTANCE);
+                } else {
+                    obj.addProperty("queue_position", queuePosition);
+                }
+                obj.addProperty("queued_at", queuedAt.toString());
+                if (startedAt == null) {
+                    obj.add("started_at", JsonNull.INSTANCE);
+                } else {
+                    obj.addProperty("started_at", startedAt.toString());
+                }
                 obj.addProperty("completed", completed);
                 obj.addProperty("total", total);
                 obj.addProperty("bytes_done", bytesDone);

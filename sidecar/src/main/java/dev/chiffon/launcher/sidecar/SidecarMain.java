@@ -16,6 +16,7 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Map;
 
 /**
  * Entry point for the Chiffon Launcher headless Java sidecar.
@@ -59,6 +60,7 @@ public final class SidecarMain {
         Path dataDir = dataDirResolution.dataDir();
         String dataDirMode = dataDirResolution.mode();
         Path cacheDir = resolveCacheDirectory(args, dataDir);
+        int maxConcurrentSyncs = resolveMaxConcurrentSyncs(args);
 
         // Invariant 2: Bind HMCLCore's global CacheRepository to our managed cache directory before any HMCLCore call.
         CacheRepository.setInstance(new DefaultCacheRepository(cacheDir));
@@ -67,9 +69,17 @@ public final class SidecarMain {
                 + ", java=" + System.getProperty("java.version")
                 + ", dataDir=" + dataDir
                 + ", dataDirMode=" + dataDirMode
-                + ", cacheDir=" + cacheDir + ")");
+                + ", cacheDir=" + cacheDir
+                + ", maxConcurrentSyncs=" + maxConcurrentSyncs + ")");
 
-        JsonRpcServer server = new JsonRpcServer(SIDECAR_VERSION, dataDir, dataDirMode, cacheDir, rpcOut);
+        JsonRpcServer server = new JsonRpcServer(
+                SIDECAR_VERSION,
+                dataDir,
+                dataDirMode,
+                cacheDir,
+                rpcOut,
+                maxConcurrentSyncs
+        );
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
@@ -118,5 +128,31 @@ public final class SidecarMain {
             return Path.of(env.trim()).toAbsolutePath().normalize();
         }
         return dataDir.resolve("cache").resolve("hmcl").toAbsolutePath().normalize();
+    }
+
+    public static int resolveMaxConcurrentSyncs(String[] args) {
+        return resolveMaxConcurrentSyncs(args, System.getenv());
+    }
+
+    public static int resolveMaxConcurrentSyncs(String[] args, Map<String, String> env) {
+        String cliVal = DataDirectoryResolver.extractCliOption(args, "--max-concurrent-syncs");
+        if (cliVal != null && !cliVal.isBlank()) {
+            try {
+                return SyncService.clampMaxConcurrentSyncs(Integer.parseInt(cliVal.trim()));
+            } catch (NumberFormatException e) {
+                System.err.println("[chiffon-sidecar] Ignoring invalid --max-concurrent-syncs value '" + cliVal + "'");
+            }
+        }
+        if (env != null) {
+            String envVal = env.get("CHIFFON_MAX_CONCURRENT_SYNCS");
+            if (envVal != null && !envVal.isBlank()) {
+                try {
+                    return SyncService.clampMaxConcurrentSyncs(Integer.parseInt(envVal.trim()));
+                } catch (NumberFormatException e) {
+                    System.err.println("[chiffon-sidecar] Ignoring invalid CHIFFON_MAX_CONCURRENT_SYNCS value '" + envVal + "'");
+                }
+            }
+        }
+        return SyncService.DEFAULT_MAX_CONCURRENT_SYNCS;
     }
 }
