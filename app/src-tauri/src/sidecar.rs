@@ -17,6 +17,7 @@ const SIDECAR_MAIN_CLASS: &str = "dev.chiffon.launcher.sidecar.SidecarMain";
 
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+pub const STAGE_REFRESH_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 pub const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
 pub const STABLE_RESET_WINDOW: Duration = Duration::from_secs(60);
 pub const MAX_AUTO_RESTARTS: u32 = 3;
@@ -36,6 +37,7 @@ pub const ALLOWED_FRONTEND_RPC_METHODS: &[&str] = &[
     "system.getState",
     "source.inspect",
     "source.trust",
+    "source.refreshStage",
     "source.list",
     "source.remove",
     "sync.plan",
@@ -46,6 +48,13 @@ pub const ALLOWED_FRONTEND_RPC_METHODS: &[&str] = &[
 
 pub fn is_allowed_frontend_rpc_method(method: &str) -> bool {
     ALLOWED_FRONTEND_RPC_METHODS.contains(&method)
+}
+
+pub fn rpc_timeout_for_method(method: &str) -> Duration {
+    match method {
+        "source.refreshStage" => STAGE_REFRESH_RPC_TIMEOUT,
+        _ => DEFAULT_RPC_TIMEOUT,
+    }
 }
 
 /// Computes exponential backoff delay for 1-based auto-restart attempt (1..=3).
@@ -564,7 +573,8 @@ impl SidecarSupervisor {
             }
         }
         let params_val = params.unwrap_or_else(|| json!({}));
-        self.send_rpc(method, params_val, DEFAULT_RPC_TIMEOUT).await
+        let timeout = rpc_timeout_for_method(method);
+        self.send_rpc(method, params_val, timeout).await
     }
 
     pub fn restart_blocking(self: &Arc<Self>) -> Result<LifecycleSnapshot, SidecarError> {
@@ -1341,6 +1351,7 @@ mod tests {
             "system.getState",
             "source.inspect",
             "source.trust",
+            "source.refreshStage",
             "source.list",
             "source.remove",
             "sync.plan",
@@ -1353,6 +1364,15 @@ mod tests {
                 "expected {allowed} to be allowed"
             );
         }
+
+        assert_eq!(
+            rpc_timeout_for_method("source.refreshStage"),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            rpc_timeout_for_method("system.ping"),
+            Duration::from_secs(60)
+        );
 
         for denied in [
             "system.shutdown",

@@ -73,6 +73,20 @@ public final class SourceStore {
     }
 
     /**
+     * Runs a read operation while holding the shared read lock, serialized against atomic
+     * {@code source.trust} / {@code source.remove} write-lock operations.
+     */
+    public <T> T withReadLock(Supplier<T> action) {
+        Objects.requireNonNull(action, "action");
+        rwLock.readLock().lock();
+        try {
+            return action.get();
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    /**
      * Runs a multi-step read-modify-write operation while holding the exclusive write lock.
      * Reentrant for nested {@link #loadAll()} and {@link #saveAll(List)} calls on the same thread.
      */

@@ -1,4 +1,4 @@
-# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3 / M1.4)
+# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3 / M1.4 / M2.1)
 
 Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (**NDJSON**) conforming to **JSON-RPC 2.0**. All logs go strictly to `stderr`.
 
@@ -79,8 +79,13 @@ Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (
 | `OPTIONAL_SELECTION_REQUIRED` | `-32054` | `false` | `allow_optional_prompt` is `true` and manifest declares unanswered optional groups (`details.group_ids`) |
 | `INVALID_OPTIONAL_SELECTION` | `-32055` | `false` | Invalid or blank optional group ID in `sync.setOptionalSelections` |
 | `SYNC_FAILED` | `-32056` | `true` | Download verification, staging, commit, or circuit-breaker failure during sync |
-| `PACK_ID_MISMATCH` | `-32057` | `false` | Remote signed `release.json` `pack_id` does not match the trusted `pack_id` pinned in `sources.json` |
-| `SHUTTING_DOWN` | `-32058` | `false` | Sidecar is shutting down (`system.shutdown` or `stdin` EOF); new `sync.plan` / `sync.apply` requests are rejected |
+| `PACK_ID_MISMATCH` | `-32057` | `false` | Remote signed `release.json` or `stage.json` `pack_id` does not match the trusted `pack_id` pinned in `sources.json` |
+| `SHUTTING_DOWN` | `-32058` | `false` | Sidecar is shutting down (`system.shutdown` or `stdin` EOF); new `sync.plan`, `sync.apply`, and `source.refreshStage` requests are rejected |
+| `STAGE_MANIFEST_INVALID` | `-32060` | `false` | Invalid `stage.json` JSON, unsupported `schema_version`, invalid `revision`, size > 512 KB, or 5-slot presentation constraint violation |
+| `STAGE_REPLAY_DETECTED` | `-32061` | `false` | Incoming `stage.json` has `revision < last_revision`, or equal `revision` with a different `manifest_sha256` |
+| `STAGE_ASSET_INVALID` | `-32062` | `false` | Unsupported/disallowed bitmap magic bytes (non-PNG/JPEG/WebP, SVG, GIF, HTML, animated WebP), corrupted header, missing cached asset in `cache_only`, or pixel dimensions outside `1..8192` |
+| `STAGE_ASSET_TOO_LARGE` | `-32063` | `false` | Streaming byte count exceeded limit (`logo > 2 MB`, `background > 10 MB`) |
+| `STAGE_ASSET_HASH_MISMATCH` | `-32064` | `false` | Asset SHA-256 digest does not match declared `AssetRef.sha256` or cached metadata (including local cache tampering) |
 
 ---
 
@@ -166,6 +171,9 @@ Re-fetches and re-verifies `release.json` + `.sig`, checks `expected_public_key_
       "stage_id": "example-smp",
       "type": "chiffon",
       "state": "IDLE",
+      "last_error": null,
+      "stage_revision": null,
+      "stage_theme_color": null,
       "display_name": "Example SMP",
       "pack_id": "example-smp",
       "release_url": "https://pack.example.com/pack/release.json",
@@ -260,6 +268,8 @@ Returns the authoritative full backend snapshot. `stages[].state` reflects live 
         "type": "chiffon",
         "state": "IDLE",
         "last_error": null,
+        "stage_revision": 3,
+        "stage_theme_color": "#4F8EF7",
         "display_name": "Example SMP",
         "pack_id": "example-smp",
         "release_url": "https://pack.example.com/pack/release.json",
@@ -601,3 +611,159 @@ Each task guards `(phase, status, cancellable)` transitions with a private `stat
 - Default **150 ms** throttle window per task with trailing coalescing flush so burst updates never lose the latest progress snapshot.
 - The first event and any transition in `phase`, `status`, or `cancellable` pass through immediately and cancel any pending trailing timer.
 - Task completion strictly follows: **unsubscribe `ProgressTracker` → close `ProgressThrottler` → close `DownloadEngine` / clean uncommitted staging / persist `sources.json` version on `COMPLETED` → remove from `active_tasks` / update stage state / release locks → emit `event.taskFinished`**, guaranteeing zero late `event.progress` notifications after `event.taskFinished`.
+
+---
+
+## 6. Independent `stage.json` Protocol, Asset Cache & `source.refreshStage` (M2.1)
+
+### 6.1 Discovery, Detached Signature & Anti-Replay
+
+- **URL Discovery**: Uses `SourceRecord.stage_url` if explicitly configured; otherwise probes sibling `stage.json` in the same directory as `SourceRecord.release_url` (e.g. `.../pack/release.json` → `.../pack/stage.json`). Only `https://` and loopback `http://` are allowed, and `https:// → http://` redirects are rejected (`INVALID_URL`).
+- **Detached Ed25519 Signature**: Reuses `:chiffon-core`'s detached raw-byte signature scheme (`stage.json` + `stage.json.sig`, 64-byte Base64 Ed25519 signature over untouched raw wire bytes), verified strictly against `SourceRecord.public_key` (`TrustedKeyRing.verifyWithKeyId` when `key_id` is present; `TrustedKeyRing.verifyAny` on the single pinned key when `key_id` is omitted). `stage.json` returning HTTP `200` while `.sig` returns `404`/`410` returns `SIGNATURE_INVALID`.
+- **Schema & Anti-Replay Constraints**:
+  - `schema_version == 1`
+  - `pack_id == SourceRecord.pack_id` (else `PACK_ID_MISMATCH`)
+  - `revision >= 1`; if `revision < cached last_revision` or `(revision == last_revision && manifest_sha256 != cached last_manifest_sha256)` → `STAGE_REPLAY_DETECTED`. If `revision == last_revision` and `manifest_sha256` matches an active cache → `status: "NOT_MODIFIED"`.
+  - HTTP `404` silently falls back to default empty 5 slots (`status: "NOT_FOUND"`) while **preserving `last_revision` and `last_manifest_sha256` in `meta.json`** to prevent replay after a 404 window.
+  - Key rotation (`source.trust` with `KEY_ROTATED` or `meta.public_key_fingerprint != SourceRecord.public_key_fingerprint`) automatically invalidates old cached files, old ETag, and old `last_revision` watermark.
+
+### 6.2 `stage.json` Schema (v1) & 5-Slot Constraints
+
+Both the canonical `SPEC.md §7.3` nested `presentation` layout (`background.images`, `background.interval_seconds`, `social_links`) and the flat M2.1 shorthand layout (`backgrounds`, `background_interval_ms`, `links`) are accepted (mixing both in the same document is rejected with `STAGE_MANIFEST_INVALID`):
+
+```json
+{
+  "schema_version": 1,
+  "pack_id": "example-smp",
+  "revision": 3,
+  "key_id": "key-a-1",
+  "updated_at": "2026-12-22T02:00:00Z",
+  "display_name": "Example SMP",
+  "presentation": {
+    "theme_color": "#4F8EF7",
+    "logo": { "url": "https://pack.example.com/assets/logo.png", "sha256": "<optional-64-hex>" },
+    "background": {
+      "mode": "slideshow",
+      "interval_seconds": 8,
+      "images": [
+        { "url": "https://pack.example.com/assets/bg-1.webp", "sha256": "<optional-64-hex>" }
+      ]
+    },
+    "announcements": [
+      {
+        "id": "maint-2026-12-22",
+        "date": "2026-12-22",
+        "title": "Scheduled Maintenance",
+        "body_markdown": "Routine backup. **No modpack update required.**",
+        "pinned": false
+      }
+    ],
+    "social_links": [
+      { "label": "Wiki", "url": "https://wiki.example.com", "icon": "wiki" }
+    ]
+  }
+}
+```
+
+- **5-Slot Limits**:
+  - `theme_color`: optional nullable `#RRGGBB` (`^#[0-9A-Fa-f]{6}$`, normalized uppercase; invalid → `STAGE_MANIFEST_INVALID`).
+  - `logo`: at most 1 raster image, streaming cap **2 MB**.
+  - `backgrounds`: at most **6** raster images, streaming cap **10 MB** each; `background_interval_ms` defaults to `8000`, valid range `3000..60000`.
+  - `announcements`: at most **20** entries; each `body_markdown` ≤ **16 KB** UTF-8, cumulative `body_markdown` ≤ **128 KB** UTF-8.
+  - `links` / `social_links`: at most **8** entries; `url` is **strictly `https://` only** (rejects `http://`, `javascript:`, etc.); `icon` defaults to `"other"` and must be in `{website, discord, qq, github, wiki, bilibili, forum, other}`.
+- **Pure-Byte Raster Asset Validation (Zero `java.awt` / `javax.imageio` / `javafx.scene.image`)**:
+  - Only **PNG** (`89 50 4E 47 0D 0A 1A 0A` + `IHDR`), **JPEG** (`FF D8 FF` + `SOF0/SOF2`), and static **WebP** (`RIFF....WEBP` + `VP8 /VP8L/VP8X`, rejecting animated `ANIM` flag) are accepted, ignoring `Content-Type` and file extension. SVG, GIF, HTML, and video are rejected (`STAGE_ASSET_INVALID`).
+  - Pixel width and height must both be in `1..8192` (`STAGE_ASSET_INVALID`).
+  - Streaming byte caps (ignoring `Content-Length`): `stage.json` ≤ `512 KB`, `stage.json.sig` ≤ `1 KB`, `logo` ≤ `2 MB`, each background ≤ `10 MB`.
+  - When `AssetRef.sha256` is present, strictly verified with `HashUtil.constantTimeEqualsHex` (`STAGE_ASSET_HASH_MISMATCH`).
+
+### 6.3 Content-Addressed Cache, ETag & Empty Announcement Fallback
+
+```text
+<data_dir>/cache/stages/<stage_id>/
+├── meta.json                   # ETag, Last-Modified, public_key_fingerprint, last_revision, active asset metadata
+├── stage.json                  # Exact raw verified wire bytes
+├── stage.json.sig              # Exact raw verified detached signature
+├── fallback-changelog.json     # Atomically written on verified release.json (source.trust / sync.plan / sync.apply)
+└── assets/
+    └── <sha256>.<ext>          # Content-addressed verified raster assets (png / jpg / webp)
+```
+
+- **Atomic Commit & Orphan Sweep**: Downloads stream to an isolated temporary directory first. Only after the manifest and **all** referenced assets pass validation—and `SourceStore` confirms `stage_id` was not concurrently removed by `source.remove`—are assets, `stage.json`, `stage.json.sig`, and `meta.json` atomically replaced and unreferenced orphan files / `.tmp` files swept from `assets/`. Any failure leaves the previous valid cache intact.
+- **Policies**:
+  - `"conditional"` (default): sends `If-None-Match` / `If-Modified-Since` for `stage.json` and for assets lacking `sha256`; assets with matching `sha256` on disk are re-verified and reused with zero network requests. On HTTP `304`, local `stage.json` SHA-256, Ed25519 signature, and local assets are strictly re-verified; missing local asset files are automatically backfilled.
+  - `"force"`: bypasses manifest/asset ETag headers (still reuses already-verified `sha256`-pinned local assets).
+  - `"cache_only"`: strictly zero network requests; re-verifies local `stage.json`, `.sig`, and all referenced assets.
+- **Offline Fallback**: On `NETWORK_ERROR`, if a valid cached stage exists and passes strict SHA-256 + Ed25519 + asset re-verification, `source.refreshStage` returns RPC **success** with `status: "STALE_OFFLINE"`, `stale: true`, and `refresh_error`. Without valid cache it returns `NETWORK_ERROR`. All security/integrity errors always return JSON-RPC `error`.
+- **Empty Announcement Fallback**: `source.trust`, `sync.plan`, and `sync.apply` atomically record `fallback-changelog.json` upon verifying `release.json` (`source.inspect` remains strictly zero-write). When `stage.json` has empty `announcements` or returns `404`, `source.refreshStage` synthesizes a single announcement with `announcements_source: "RELEASE_CHANGELOG"` (or `"NONE"` when no changelog exists).
+- **Non-Blocking Dispatch & StageSummary**: `JsonRpcServer` dispatches `source.refreshStage` onto a dedicated 4-thread daemon pool (writing responses atomically under `outputLock`) so slow downloads never stall `system.ping` or `sync.cancel`, and uses a per-stage cache lock independent of `SyncService` (never blocked by `STAGE_BUSY`). `system.getState`, `source.list`, and `source.trust` include lightweight `stage_revision` and `stage_theme_color` (both nullable) in every `StageSummary`.
+
+### 6.4 `source.refreshStage`
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-20",
+  "method": "source.refreshStage",
+  "params": {
+    "stage_id": "example-smp",
+    "policy": "conditional",
+    "timeout_ms": 15000
+  }
+}
+```
+
+**Response:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-20",
+  "result": {
+    "stage_id": "example-smp",
+    "status": "UPDATED",
+    "stale": false,
+    "refresh_error": null,
+    "stage_url": "https://pack.example.com/pack/stage.json",
+    "revision": 3,
+    "manifest_sha256": "<64-char-hex>",
+    "etag": "\"rev-3\"",
+    "fetched_at": "2026-12-27T13:00:00Z",
+    "display_name": "Example SMP",
+    "updated_at": "2026-12-22T02:00:00Z",
+    "status_url": null,
+    "quick_play_address": null,
+    "announcements_source": "STAGE",
+    "presentation": {
+      "theme_color": "#4F8EF7",
+      "logo": {
+        "url": "https://pack.example.com/assets/logo.png",
+        "sha256": "<64-char-hex>",
+        "format": "png",
+        "width": 256,
+        "height": 256,
+        "size_bytes": 12345,
+        "local_path": "C:\\ChiffonLauncher\\data\\cache\\stages\\example-smp\\assets\\<sha256>.png"
+      },
+      "backgrounds": [],
+      "background_interval_ms": 8000,
+      "announcements": [
+        {
+          "id": "maint-2026-12-22",
+          "title": "Scheduled Maintenance",
+          "body_markdown": "Routine backup. **No modpack update required.**",
+          "date": "2026-12-22",
+          "pinned": false
+        }
+      ],
+      "links": [
+        { "label": "Wiki", "url": "https://wiki.example.com", "icon": "wiki" }
+      ]
+    }
+  }
+}
+```
+
+- `status`: `"UPDATED"` | `"NOT_MODIFIED"` | `"NOT_FOUND"` | `"STALE_OFFLINE"`.
+- `announcements_source`: `"STAGE"` | `"RELEASE_CHANGELOG"` | `"NONE"`.
+- Asset `local_path` is an absolute filesystem path pointing to `<data_dir>/cache/stages/<stage_id>/assets/<sha256>.<ext>` (never a `file://` URL).
