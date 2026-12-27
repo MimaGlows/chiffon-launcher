@@ -88,3 +88,7 @@ jobs:
       - name: Cargo check (Tauri shell)
         working-directory: app/src-tauri
         run: cargo check
+
+      - name: Cargo test (Tauri shell)
+        working-directory: app/src-tauri
+        run: cargo test
