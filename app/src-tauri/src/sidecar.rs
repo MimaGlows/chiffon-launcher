@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 
 const SIDECAR_MAIN_CLASS: &str = "dev.chiffon.launcher.sidecar.SidecarMain";
@@ -833,7 +833,9 @@ impl SidecarSupervisor {
                     .map(|s| s.to_string());
 
                 if let Some(ref dir) = data_dir {
-                    self.logs.configure_data_dir(Path::new(dir));
+                    let data_path = Path::new(dir);
+                    self.logs.configure_data_dir(data_path);
+                    self.configure_stage_asset_scope(data_path);
                 }
 
                 {
@@ -1234,6 +1236,26 @@ impl SidecarSupervisor {
         let _ = self.app.emit(EVENT_LIFECYCLE, snap);
     }
 
+    fn configure_stage_asset_scope(&self, data_dir: &Path) {
+        match normalize_stage_cache_dir(data_dir) {
+            Ok(stages_dir) => {
+                if let Err(err) = self
+                    .app
+                    .asset_protocol_scope()
+                    .allow_directory(&stages_dir, true)
+                {
+                    self.logs.push_line(format!(
+                        "[supervisor] Failed to allow assetProtocol scope for '{}': {err}",
+                        stages_dir.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                self.logs.push_line(format!("[supervisor] {err}"));
+            }
+        }
+    }
+
     fn snapshot_from_inner(guard: &SupervisorInner) -> LifecycleSnapshot {
         LifecycleSnapshot {
             state: guard.state,
@@ -1252,6 +1274,35 @@ impl Drop for SidecarSupervisor {
     fn drop(&mut self) {
         self.shutdown_graceful();
     }
+}
+
+/// Strips the Windows extended-length verbatim path prefix (`\\?\` or `\\?\UNC\`)
+/// so `asset_protocol_scope().allow_directory(...)` matches normal paths passed to
+/// frontend `convertFileSrc(...)`.
+pub fn strip_windows_verbatim_prefix_str(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        return rest.to_string();
+    }
+    raw.to_string()
+}
+
+/// Ensures `<data_dir>/cache/stages` exists and returns a normalized directory path
+/// safe for registering with Tauri's `assetProtocol` scope on Windows and macOS.
+pub fn normalize_stage_cache_dir(data_dir: &Path) -> Result<PathBuf, String> {
+    let stages_dir = data_dir.join("cache").join("stages");
+    fs::create_dir_all(&stages_dir).map_err(|e| {
+        format!(
+            "Failed to ensure stage cache directory '{}': {e}",
+            stages_dir.display()
+        )
+    })?;
+    let resolved = fs::canonicalize(&stages_dir).unwrap_or(stages_dir);
+    Ok(PathBuf::from(strip_windows_verbatim_prefix_str(
+        &resolved.to_string_lossy(),
+    )))
 }
 
 pub fn resolve_java_executable() -> PathBuf {
@@ -1513,6 +1564,55 @@ mod tests {
         assert_eq!(lines.last().unwrap(), "line-249");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\C:\Users\Player\Chiffon\data\cache\stages"),
+            r"C:\Users\Player\Chiffon\data\cache\stages"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\UNC\fileserver\share\data\cache\stages"),
+            r"\\fileserver\share\data\cache\stages"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\unc\fileserver\share\stages"),
+            r"\\fileserver\share\stages"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"C:\Users\Player\data\cache\stages"),
+            r"C:\Users\Player\data\cache\stages"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(
+                "/Users/player/Library/Application Support/ChiffonLauncher/cache/stages"
+            ),
+            "/Users/player/Library/Application Support/ChiffonLauncher/cache/stages"
+        );
+    }
+
+    #[test]
+    fn normalize_stage_cache_dir_creates_dir_and_strips_verbatim_prefix() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("chiffon-stage-scope-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let normalized = normalize_stage_cache_dir(&base)
+            .expect("normalize_stage_cache_dir should create cache/stages");
+        assert!(normalized.is_dir(), "cache/stages directory must exist");
+        assert!(
+            !normalized.to_string_lossy().starts_with(r"\\?\"),
+            "normalized path must not retain Windows verbatim prefix: {}",
+            normalized.display()
+        );
+        assert_eq!(
+            normalized.file_name().and_then(|s| s.to_str()),
+            Some("stages")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(windows)]
