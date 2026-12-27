@@ -162,6 +162,7 @@ public final class SyncService {
     private final int maxConcurrentSyncs;
     private final int maxQueuedSyncs;
     private final int perTaskDownloadConcurrency;
+    private final BiConsumer<String, ReleaseManifest> onReleaseVerified;
 
     private final ScheduledExecutorService throttlerScheduler;
 
@@ -253,6 +254,32 @@ public final class SyncService {
             int maxConcurrentSyncs,
             int maxQueuedSyncs
     ) {
+        this(
+                store,
+                chainVerifier,
+                clock,
+                notificationEmitter,
+                progressThrottleMs,
+                commitOperationHookSupplier,
+                preDownloadTestHook,
+                maxConcurrentSyncs,
+                maxQueuedSyncs,
+                (stageId, manifest) -> {}
+        );
+    }
+
+    public SyncService(
+            SourceStore store,
+            SignatureChainVerifier chainVerifier,
+            Clock clock,
+            BiConsumer<String, JsonObject> notificationEmitter,
+            long progressThrottleMs,
+            Supplier<TransactionCommitter.OperationHook> commitOperationHookSupplier,
+            Runnable preDownloadTestHook,
+            int maxConcurrentSyncs,
+            int maxQueuedSyncs,
+            BiConsumer<String, ReleaseManifest> onReleaseVerified
+    ) {
         this.store = Objects.requireNonNull(store, "store");
         this.chainVerifier = Objects.requireNonNull(chainVerifier, "chainVerifier");
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -265,6 +292,7 @@ public final class SyncService {
         this.maxConcurrentSyncs = clampMaxConcurrentSyncs(maxConcurrentSyncs);
         this.maxQueuedSyncs = maxQueuedSyncs > 0 ? maxQueuedSyncs : DEFAULT_MAX_QUEUED_SYNCS;
         this.perTaskDownloadConcurrency = computePerTaskDownloadConcurrency(this.maxConcurrentSyncs);
+        this.onReleaseVerified = onReleaseVerified != null ? onReleaseVerified : (stageId, manifest) -> {};
         this.throttlerScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "chiffon-progress-throttler");
             t.setDaemon(true);
@@ -448,6 +476,7 @@ public final class SyncService {
                     request.timeoutMs(),
                     urlValidator
             );
+            onReleaseVerified.accept(stageId, verifiedRelease.manifest());
             VerifiedSignatureChain chain = fetchAndVerifyPackAndIndex(verifiedRelease, downloadEngine);
             ReleaseManifest manifest = chain.release().manifest();
 
@@ -938,6 +967,7 @@ public final class SyncService {
                     urlValidator
             );
             ReleaseManifest manifest = verifiedRelease.manifest();
+            onReleaseVerified.accept(task.stageId, manifest);
 
             if (task.isCancelling() || Thread.currentThread().isInterrupted()) {
                 throw new SyncCancelledException();

@@ -51,6 +51,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -77,13 +78,15 @@ public final class SourceService {
     private final Predicate<String> stageBusyChecker;
     private final Consumer<String> onStageTrusted;
     private final Consumer<String> onStageRemoved;
+    private final Consumer<String> onKeyRotated;
+    private final BiConsumer<String, ReleaseManifest> onReleaseVerified;
 
     public SourceService(SourceStore store) {
-        this(store, new SignatureChainVerifier(), Clock.systemUTC(), stageId -> false, stageId -> {}, stageId -> {});
+        this(store, new SignatureChainVerifier(), Clock.systemUTC(), stageId -> false, stageId -> {}, stageId -> {}, stageId -> {}, (stageId, manifest) -> {});
     }
 
     public SourceService(SourceStore store, SignatureChainVerifier chainVerifier, Clock clock) {
-        this(store, chainVerifier, clock, stageId -> false, stageId -> {}, stageId -> {});
+        this(store, chainVerifier, clock, stageId -> false, stageId -> {}, stageId -> {}, stageId -> {}, (stageId, manifest) -> {});
     }
 
     public SourceService(
@@ -94,12 +97,27 @@ public final class SourceService {
             Consumer<String> onStageTrusted,
             Consumer<String> onStageRemoved
     ) {
+        this(store, chainVerifier, clock, stageBusyChecker, onStageTrusted, onStageRemoved, stageId -> {}, (stageId, manifest) -> {});
+    }
+
+    public SourceService(
+            SourceStore store,
+            SignatureChainVerifier chainVerifier,
+            Clock clock,
+            Predicate<String> stageBusyChecker,
+            Consumer<String> onStageTrusted,
+            Consumer<String> onStageRemoved,
+            Consumer<String> onKeyRotated,
+            BiConsumer<String, ReleaseManifest> onReleaseVerified
+    ) {
         this.store = Objects.requireNonNull(store, "store");
         this.chainVerifier = Objects.requireNonNull(chainVerifier, "chainVerifier");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.stageBusyChecker = stageBusyChecker != null ? stageBusyChecker : stageId -> false;
         this.onStageTrusted = onStageTrusted != null ? onStageTrusted : stageId -> {};
         this.onStageRemoved = onStageRemoved != null ? onStageRemoved : stageId -> {};
+        this.onKeyRotated = onKeyRotated != null ? onKeyRotated : stageId -> {};
+        this.onReleaseVerified = onReleaseVerified != null ? onReleaseVerified : (stageId, manifest) -> {};
     }
 
     public SourceStore store() {
@@ -346,6 +364,9 @@ public final class SourceService {
                     updated.add(rec.stageId().equals(existing.stageId()) ? persistedRecord : rec);
                 }
                 store.saveAll(updated);
+                if (TRUST_KEY_ROTATED.equals(trustStatus)) {
+                    onKeyRotated.accept(persistedRecord.stageId());
+                }
             }
 
             // Create empty instances/<stage_id>/ directory (path boundary validated)
@@ -364,6 +385,7 @@ public final class SourceService {
         });
 
         onStageTrusted.accept(persisted.record().stageId());
+        onReleaseVerified.accept(persisted.record().stageId(), bundle.verifiedRelease().manifest());
 
         JsonObject result = new JsonObject();
         result.addProperty("trust_status", persisted.trustStatus());

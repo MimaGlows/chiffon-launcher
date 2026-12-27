@@ -12,6 +12,7 @@ import com.google.gson.JsonPrimitive;
 import dev.chiffon.launcher.source.SourceRecord;
 import dev.chiffon.launcher.source.SourceService;
 import dev.chiffon.launcher.source.SourceStore;
+import dev.chiffon.launcher.stage.StageService;
 import dev.chiffon.launcher.storage.DataDirectoryResolver;
 import dev.chiffon.launcher.sync.ProgressThrottler;
 import dev.chiffon.launcher.sync.SyncService;
@@ -29,6 +30,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -45,6 +51,7 @@ import java.util.function.Supplier;
 public final class JsonRpcServer {
     private static final String JSONRPC_VERSION = "2.0";
     private static final int STATE_SCHEMA_VERSION = 1;
+    private static final int STAGE_REFRESH_POOL_SIZE = 4;
 
     private final Gson gson = new GsonBuilder()
             .disableHtmlEscaping()
@@ -55,7 +62,10 @@ public final class JsonRpcServer {
     private final String dataDirMode;
     private final Path cacheDir;
     private final SourceService sourceService;
+    private final StageService stageService;
     private final SyncService syncService;
+    private final ExecutorService stageRefreshExecutor;
+    private volatile boolean shuttingDown;
 
     private final Object outputLock = new Object();
     private final Writer outputWriter;
@@ -131,9 +141,11 @@ public final class JsonRpcServer {
         this.dataDirMode = Objects.requireNonNull(dataDirMode, "dataDirMode");
         this.cacheDir = Objects.requireNonNull(cacheDir, "cacheDir").toAbsolutePath().normalize();
         this.sourceService = Objects.requireNonNull(sourceService, "sourceService");
+        this.stageService = new StageService(sourceService.store());
         this.outputWriter = null;
         this.notificationSink = null;
         this.syncService = new SyncService(sourceService.store(), this::emitNotification);
+        this.stageRefreshExecutor = createStageRefreshExecutor();
     }
 
     public JsonRpcServer(
@@ -186,6 +198,7 @@ public final class JsonRpcServer {
         SignatureChainVerifier verifier = new SignatureChainVerifier();
         Clock clock = Clock.systemUTC();
 
+        this.stageService = new StageService(store, clock);
         this.syncService = new SyncService(
                 store,
                 verifier,
@@ -195,7 +208,8 @@ public final class JsonRpcServer {
                 commitOperationHookSupplier,
                 preDownloadTestHook,
                 maxConcurrentSyncs,
-                maxQueuedSyncs
+                maxQueuedSyncs,
+                this.stageService::recordFallbackChangelog
         );
         this.sourceService = new SourceService(
                 store,
@@ -203,12 +217,31 @@ public final class JsonRpcServer {
                 clock,
                 this.syncService::isStageBusy,
                 this.syncService::clearStageError,
-                this.syncService::removeStageRuntimeState
+                stageId -> {
+                    this.syncService.removeStageRuntimeState(stageId);
+                    this.stageService.onStageRemoved(stageId);
+                },
+                this.stageService::invalidateStageCache,
+                this.stageService::recordFallbackChangelog
         );
+        this.stageRefreshExecutor = createStageRefreshExecutor();
+    }
+
+    private static ExecutorService createStageRefreshExecutor() {
+        AtomicInteger counter = new AtomicInteger(0);
+        return Executors.newFixedThreadPool(STAGE_REFRESH_POOL_SIZE, r -> {
+            Thread t = new Thread(r, "chiffon-stage-refresh-" + counter.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
     }
 
     public SyncService syncService() {
         return syncService;
+    }
+
+    public StageService stageService() {
+        return stageService;
     }
 
     public record DispatchOutcome(String responseJson, boolean shouldShutdown) {
@@ -263,9 +296,86 @@ public final class JsonRpcServer {
     /**
      * Dispatches an incoming NDJSON line and atomically writes its response (if any) to the output stream.
      *
+     * <p>{@code source.refreshStage} is dispatched asynchronously onto the dedicated daemon worker pool
+     * so slow image downloads never block the {@code stdin} read loop (preserving millisecond latency for
+     * {@code system.ping} and {@code sync.cancel}). Responses are written atomically under {@link #outputLock}.
+     *
      * @return {@code true} if {@code system.shutdown} was requested
      */
     public boolean processLine(String line) {
+        JsonElement parsed;
+        try {
+            parsed = JsonParser.parseString(line);
+        } catch (JsonParseException e) {
+            writeRawLine(errorJson(JsonNull.INSTANCE, RpcErrorCode.PARSE_ERROR, "Parse error: " + e.getMessage(), null));
+            return false;
+        }
+
+        if (!parsed.isJsonObject()) {
+            writeRawLine(errorJson(JsonNull.INSTANCE, RpcErrorCode.INVALID_REQUEST, "Request must be a JSON object", null));
+            return false;
+        }
+
+        JsonObject request = parsed.getAsJsonObject();
+        JsonElement id = request.has("id") ? request.get("id") : null;
+        boolean isNotification = (id == null);
+
+        JsonElement jsonrpcEl = request.get("jsonrpc");
+        JsonElement methodEl = request.get("method");
+        if (jsonrpcEl == null || !jsonrpcEl.isJsonPrimitive() || !JSONRPC_VERSION.equals(jsonrpcEl.getAsString())
+                || methodEl == null || !methodEl.isJsonPrimitive() || methodEl.getAsString().isBlank()) {
+            if (!isNotification) {
+                writeRawLine(errorJson(id, RpcErrorCode.INVALID_REQUEST, "Invalid JSON-RPC 2.0 request envelope", null));
+            }
+            return false;
+        }
+
+        String method = methodEl.getAsString();
+        if ("source.refreshStage".equals(method)) {
+            JsonObject params;
+            try {
+                params = extractParamsObject(request.get("params"));
+            } catch (RpcException e) {
+                if (!isNotification) {
+                    writeRawLine(errorJson(id, e.errorCode(), e.getMessage(), e.details()));
+                }
+                return false;
+            }
+            if (shuttingDown) {
+                if (!isNotification) {
+                    writeRawLine(errorJson(id, RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down", null));
+                }
+                return false;
+            }
+            try {
+                stageRefreshExecutor.execute(() -> {
+                    String responseJson;
+                    try {
+                        JsonObject result = handleSourceRefreshStage(params);
+                        responseJson = isNotification ? null : resultJson(id, result);
+                    } catch (RpcException e) {
+                        responseJson = isNotification ? null : errorJson(id, e.errorCode(), e.getMessage(), e.details());
+                    } catch (Throwable t) {
+                        System.err.println("[chiffon-sidecar] Unhandled error in method source.refreshStage: " + t);
+                        responseJson = isNotification ? null : errorJson(
+                                id,
+                                RpcErrorCode.INTERNAL_ERROR,
+                                "Internal error: " + t.getMessage(),
+                                null
+                        );
+                    }
+                    if (responseJson != null) {
+                        writeRawLine(responseJson);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                if (!isNotification) {
+                    writeRawLine(errorJson(id, RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down", null));
+                }
+            }
+            return false;
+        }
+
         DispatchOutcome outcome = handleLine(line);
         if (outcome.responseJson() != null) {
             writeRawLine(outcome.responseJson());
@@ -274,17 +384,34 @@ public final class JsonRpcServer {
     }
 
     /**
-     * Marks shutdown and requests cancellation on all active tasks (respecting {@code COMMITTING}).
+     * Marks shutdown, stops accepting new async {@code source.refreshStage} jobs, and requests cancellation
+     * on all active sync tasks (respecting {@code COMMITTING}).
      */
     public void initiateShutdown() {
+        shuttingDown = true;
+        stageRefreshExecutor.shutdown();
         syncService.initiateShutdown();
     }
 
     /**
-     * Waits up to {@code timeoutMs} milliseconds for in-flight tasks to finish rollback or commit.
+     * Waits up to {@code timeoutMs} milliseconds for in-flight sync tasks and async stage refresh tasks
+     * to finish rollback, commit, or cleanup.
      */
     public boolean awaitShutdown(long timeoutMs) {
-        return syncService.awaitShutdown(timeoutMs);
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
+        boolean syncDrained = syncService.awaitShutdown(timeoutMs);
+        long remainingMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+        boolean stageDrained;
+        try {
+            stageDrained = stageRefreshExecutor.awaitTermination(remainingMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            stageDrained = stageRefreshExecutor.isTerminated();
+        }
+        if (!stageDrained) {
+            stageRefreshExecutor.shutdownNow();
+        }
+        return syncDrained && stageDrained;
     }
 
     public DispatchOutcome handleLine(String line) {
@@ -348,6 +475,9 @@ public final class JsonRpcServer {
                         false);
                 case "source.trust" -> new DispatchOutcome(
                         isNotification ? null : resultJson(id, handleSourceTrust(params)),
+                        false);
+                case "source.refreshStage" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleSourceRefreshStage(params)),
                         false);
                 case "source.list" -> new DispatchOutcome(
                         isNotification ? null : resultJson(id, handleSourceList()),
@@ -428,7 +558,7 @@ public final class JsonRpcServer {
     }
 
     private JsonObject handleShutdown() {
-        syncService.initiateShutdown();
+        initiateShutdown();
         JsonObject result = new JsonObject();
         result.addProperty("shutting_down", true);
         return result;
@@ -459,7 +589,7 @@ public final class JsonRpcServer {
         boolean allowKeyRotation = optionalBooleanParam(params, "allow_key_rotation", false);
         int timeoutMs = optionalIntParam(params, "timeout_ms", SourceService.DEFAULT_TIMEOUT_MS);
 
-        return sourceService.trust(new SourceService.TrustRequest(
+        JsonObject trustResult = sourceService.trust(new SourceService.TrustRequest(
                 releaseUrl,
                 publicKey,
                 expectedFp,
@@ -470,6 +600,29 @@ public final class JsonRpcServer {
                 allowKeyRotation,
                 timeoutMs
         ));
+        if (trustResult.has("stage") && trustResult.get("stage").isJsonObject()) {
+            JsonObject stageObj = trustResult.getAsJsonObject("stage");
+            String trustedStageId = stageObj.get("stage_id").getAsString();
+            String trustedFp = stageObj.get("public_key_fingerprint").getAsString();
+            StageService.StageSummary summary = stageService.readStageSummary(trustedStageId, trustedFp);
+            if (summary.stageRevision() != null) {
+                stageObj.addProperty("stage_revision", summary.stageRevision());
+            }
+            if (summary.stageThemeColor() != null) {
+                stageObj.addProperty("stage_theme_color", summary.stageThemeColor());
+            }
+        }
+        return trustResult;
+    }
+
+    private JsonObject handleSourceRefreshStage(JsonObject params) {
+        if (shuttingDown) {
+            throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
+        }
+        String stageId = requireStringParam(params, "stage_id");
+        String policy = optionalStringParam(params, "policy");
+        int timeoutMs = optionalIntParam(params, "timeout_ms", StageService.DEFAULT_TIMEOUT_MS);
+        return stageService.refreshStage(new StageService.RefreshRequest(stageId, policy, timeoutMs));
     }
 
     private JsonObject handleSourceList() {
@@ -530,7 +683,13 @@ public final class JsonRpcServer {
         JsonArray arr = new JsonArray();
         for (SourceRecord stage : stages) {
             SyncService.StageRuntimeState runtime = syncService.getStageRuntimeState(stage.stageId());
-            arr.add(stage.toJsonObject(runtime.state(), runtime.lastErrorCopy()));
+            StageService.StageSummary summary = stageService.readStageSummary(stage.stageId(), stage.publicKeyFingerprint());
+            arr.add(stage.toJsonObject(
+                    runtime.state(),
+                    runtime.lastErrorCopy(),
+                    summary.stageRevision(),
+                    summary.stageThemeColor()
+            ));
         }
         return arr;
     }

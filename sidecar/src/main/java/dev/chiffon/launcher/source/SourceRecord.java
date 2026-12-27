@@ -44,20 +44,41 @@ public record SourceRecord(
     }
 
     public JsonObject toJsonObject(boolean includeRuntimeState) {
-        return toJsonObject(includeRuntimeState, STATE_IDLE, null);
+        return toJsonObject(includeRuntimeState, STATE_IDLE, null, null, null);
     }
 
     public JsonObject toJsonObject(String runtimeState, JsonObject lastError) {
-        return toJsonObject(true, runtimeState == null ? STATE_IDLE : runtimeState, lastError);
+        return toJsonObject(true, runtimeState == null ? STATE_IDLE : runtimeState, lastError, null, null);
     }
 
-    private JsonObject toJsonObject(boolean includeRuntimeState, String runtimeState, JsonObject lastError) {
+    public JsonObject toJsonObject(
+            String runtimeState,
+            JsonObject lastError,
+            Long stageRevision,
+            String stageThemeColor
+    ) {
+        return toJsonObject(true, runtimeState == null ? STATE_IDLE : runtimeState, lastError, stageRevision, stageThemeColor);
+    }
+
+    private JsonObject toJsonObject(
+            boolean includeRuntimeState,
+            String runtimeState,
+            JsonObject lastError,
+            Long stageRevision,
+            String stageThemeColor
+    ) {
         JsonObject obj = new JsonObject();
         obj.addProperty("stage_id", stageId);
         obj.addProperty("type", type);
         if (includeRuntimeState) {
             obj.addProperty("state", runtimeState);
             obj.add("last_error", lastError == null ? JsonNull.INSTANCE : lastError.deepCopy());
+            if (stageRevision == null) {
+                obj.add("stage_revision", JsonNull.INSTANCE);
+            } else {
+                obj.addProperty("stage_revision", stageRevision);
+            }
+            addNullableString(obj, "stage_theme_color", stageThemeColor);
         }
         obj.addProperty("display_name", displayName);
         obj.addProperty("pack_id", packId);
