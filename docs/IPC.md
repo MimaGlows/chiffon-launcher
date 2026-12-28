@@ -1,4 +1,4 @@
-# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3 / M1.4 / M2.1 / M2.3)
+# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3 / M1.4 / M2.1 / M2.3 / M3.1)
 
 Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (**NDJSON**) conforming to **JSON-RPC 2.0**. All logs go strictly to `stderr`.
 
@@ -22,9 +22,17 @@ Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (
 ```text
 <data_dir>/
 ├── sources.json                  # Subscribed sources registry (schema_version = 1, atomic write)
+├── config.json                   # Minimal launcher settings (schema_version = 1, java_overrides, atomic write)
 ├── cache/
 │   ├── hmcl/                     # Default HMCLCore CacheRepository root
 │   └── stages/<stage_id>/        # Cached stage assets (cleaned by source.remove by default)
+├── shared/
+│   ├── runtimes/
+│   │   └── java-<major>-<os>-<arch>/   # Managed Java runtime (.chiffon-runtime.json marker)
+│   ├── versions/
+│   │   └── <version_id>/         # Shared Minecraft version (<version_id>.json + .chiffon-installed.json)
+│   ├── libraries/                # Shared Minecraft & mod loader libraries
+│   └── assets/                   # Shared Minecraft assets
 └── instances/
     └── <stage_id>/               # Isolated per-stage game directory (preserved by source.remove by default)
 ```
@@ -88,6 +96,14 @@ Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (
 | `STAGE_ASSET_HASH_MISMATCH` | `-32064` | `false` | Asset SHA-256 digest does not match declared `AssetRef.sha256` or cached metadata (including local cache tampering) |
 | `RATE_LIMITED` | `-32070` | `true` | `status.queryServer` with `force: true` exceeded the 5-second per-stage refresh cooldown (`details.retry_after_ms`) |
 | `INVALID_SERVER_ADDRESS` | `-32071` | `false` | Server address failed syntax/length/port/unspecified-address validation |
+| `RUNTIME_UNSUPPORTED_VERSION` | `-32080` | `false` | Unsupported Java major version (only `21` and `25` are supported) or unmapped `mc_version` |
+| `RUNTIME_NOT_FOUND` | `-32081` | `false` | Target Java runtime directory or executable (`bin/java.exe` / `bin/java` / `Contents/Home/bin/java`) does not exist |
+| `RUNTIME_INVALID` | `-32082` | `false` | Java runtime failed `release` / `-version` inspection, timed out (> 5 s), or major version / CPU architecture did not match |
+| `RUNTIME_DOWNLOAD_FAILED` | `-32083` | `true` | Metadata fetch, HTTP download, or archive size cap (> 512 MB) failed across all runtime download candidates |
+| `RUNTIME_HASH_MISMATCH` | `-32084` | `false` | Downloaded Java archive SHA-256 did not match official provider SHA-256 (temp files are cleaned up) |
+| `RUNTIME_EXTRACT_FAILED` | `-32085` | `false` | Archive extraction failed or was rejected by Zip Slip / Tar Slip / out-of-bounds symlink / size-bomb guards |
+| `UNSUPPORTED_LOADER` | `-32086` | `false` | Requested mod loader is not one of `vanilla`, `fabric`, or `neoforge` |
+| `INSTALL_FAILED` | `-32087` | `false` | `HMCLCore` game or mod-loader installation failed to complete or verify |
 
 ---
 
@@ -567,7 +583,8 @@ All RPC responses and asynchronous `event.*` notifications share a single `outpu
 
 - `sequence`: per-task monotonically increasing counter starting at `1`.
 - `status`: `"RUNNING"` or `"CANCELLING"`.
-- `phase`: `"PREPARING"` | `"DOWNLOADING"` | `"VERIFYING"` | `"COMMITTING"`.
+- `phase`: `"PREPARING"` | `"WAITING_SHARED_RESOURCE"` | `"DOWNLOADING"` | `"VERIFYING"` | `"COMMITTING"`.
+- `WAITING_SHARED_RESOURCE`: emitted for subsequent callers coalesced onto an in-flight shared resource (`runtime:java:<major>:<os>:<arch>` or `game:<mc_version>:<loader>[:<loader_version>]`), carrying the latest underlying progress counters (`completed`, `total`, `bytes_done`, `bytes_total`, `speed_bps`, `eta_seconds`, `current_item`).
 - `cancellable`: `true` while `status == "RUNNING"` and `phase != "COMMITTING"`, else `false`.
 
 ### 5.2 `event.taskFinished`
@@ -839,3 +856,234 @@ Queries live *Minecraft: Java Edition* 1.7+ modern Server List Ping (SLP) status
 - `status`: `"ONLINE"` | `"OFFLINE"` | `"NOT_CONFIGURED"`.
 - When `status == "OFFLINE"`, `reason` is one of `"TIMEOUT"`, `"CONNECTION_REFUSED"`, `"DNS_FAILED"`, `"RESPONSE_TOO_LARGE"`, `"INVALID_RESPONSE"`, or `"NETWORK_ERROR"`.
 - When `status == "NOT_CONFIGURED"`, `address` and all probe fields are `null` and `cached` is `false`.
+
+---
+
+## 8. Shared Resource Pool, Java Runtime Management & Game Installation (M3.1)
+
+### 8.1 `<data_dir>/config.json` & `<data_dir>/shared/` Layout
+
+- **`<data_dir>/config.json`** (`schema_version = 1`):
+  ```json
+  {
+    "schema_version": 1,
+    "java_overrides": {
+      "21": "C:\\Program Files\\Eclipse Adoptium\\jdk-21",
+      "25": "C:\\Program Files\\Eclipse Adoptium\\jdk-25"
+    }
+  }
+  ```
+  - Missing `config.json` is treated as an empty configuration without writing to disk.
+  - Corrupt JSON, unsupported `schema_version`, or invalid entries return `IO_ERROR` (`-32040`) and are never silently overwritten.
+  - Writes are atomic (same-directory temp file → `FileChannel.force(true)` → `ATOMIC_MOVE + REPLACE_EXISTING`).
+
+- **`<data_dir>/shared/`**:
+  - `shared/runtimes/java-<major>-<os>-<arch>/`: managed Java runtimes containing an atomic `.chiffon-runtime.json` completion marker (`schema_version: 1`, `major`, `version`, `os`, `arch`, `provider`, `sha256`, `installed_at`).
+  - `shared/versions/<version_id>/`: deterministic `version_id` (`<mc_version>` for `vanilla`; `<mc_version>-<loader>-<loader_version>` for `fabric`/`neoforge`, restricted to `[A-Za-z0-9._-]`) containing `<version_id>.json` and atomic `.chiffon-installed.json` completion marker written only after full installation and completion checks pass.
+  - `shared/libraries/` and `shared/assets/`: shared Minecraft and mod-loader artifacts managed by `HmclGameInstallAdapter` (`HMCLCore` `CacheRepository` remains bound to `<data_dir>/cache/hmcl`).
+
+### 8.2 Single-Flight Coalescing & Reference-Counted Cancellation
+
+- Canonical shared resource keys:
+  - Java runtime: `runtime:java:<major>:<os>:<arch>` (e.g. `runtime:java:25:windows:x64`)
+  - Game install: `game:<mc_version>:vanilla` or `game:<mc_version>:<loader>:<loader_version>` (e.g. `game:1.21.1:neoforge:21.1.268`)
+- Concurrent requests for the same key share one underlying execution. Subsequent callers receive `phase: "WAITING_SHARED_RESOURCE"` via `event.progress` along with underlying progress snapshots.
+- Cancelling a single waiter (`task.cancel`) immediately emits `event.taskFinished` (`status: "CANCELLED"`) for that `task_id` without interrupting the underlying work while `refCount > 0`. Only when the last waiter detaches (`refCount == 0`) is the underlying download / `HMCLCore` `Task` cancelled and temporary files cleaned up.
+- On underlying failure, the in-flight key is immediately evicted and the error is broadcast to all attached waiters so retries start fresh.
+- Different `version_id` game installations are additionally serialized by a dedicated `Semaphore(1)` to avoid concurrent `HMCLCore` writes to shared `libraries/` and `assets/` without blocking `sync.apply`.
+- `system.getState` includes active `sync`, `runtime`, and `install` tasks in `active_tasks`. `system.shutdown` / `stdin` EOF cancels all in-flight `runtime` and `install` tasks within the graceful shutdown window.
+
+### 8.3 `runtime.detectJava`
+
+Detects available Java runtimes using lookup precedence: `CUSTOM` (`config.json`) → `MANAGED` (`shared/runtimes/java-<major>-<os>-<arch>` with `.chiffon-runtime.json`) → `BUNDLED_OR_HOST` (current sidecar JVM, strictly for `major == 21`). Accepts optional `major`, `mc_version` (`1.21.x` → `21`, `26.x` → `25`), or `stage_id`.
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-40",
+  "method": "runtime.detectJava",
+  "params": {
+    "mc_version": "26.1.2"
+  }
+}
+```
+
+**Response:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-40",
+  "result": {
+    "os": "windows",
+    "arch": "x64",
+    "target_major": 25,
+    "mc_version": "26.1.2",
+    "found": true,
+    "selected": {
+      "major": 25,
+      "version": "25.0.1",
+      "arch": "x64",
+      "vendor": "Eclipse Adoptium",
+      "home_dir": "C:\\ChiffonLauncher\\data\\shared\\runtimes\\java-25-windows-x64",
+      "executable": "C:\\ChiffonLauncher\\data\\shared\\runtimes\\java-25-windows-x64\\bin\\java.exe",
+      "source": "MANAGED"
+    },
+    "custom_override_path": null,
+    "custom_override_error": null,
+    "candidates": [],
+    "managed_runtimes": [],
+    "java_overrides": {}
+  }
+}
+```
+
+### 8.4 `runtime.setCustomJava`
+
+Validates a local JDK/JRE directory (or `java`/`java.exe` binary) via `JavaRuntimeInspector` (`release` file + `<java_bin> -version` with 5-second timeout and cleared `JAVA_TOOL_OPTIONS` / `_JAVA_OPTIONS`, checking major version and CPU architecture) and atomically persists it into `<data_dir>/config.json`. Passing `"path": null` clears the override for `major`.
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-41",
+  "method": "runtime.setCustomJava",
+  "params": {
+    "major": 25,
+    "path": "C:\\Program Files\\Eclipse Adoptium\\jdk-25"
+  }
+}
+```
+
+**Response:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-41",
+  "result": {
+    "major": 25,
+    "cleared": false,
+    "path": "C:\\Program Files\\Eclipse Adoptium\\jdk-25",
+    "runtime": {
+      "major": 25,
+      "version": "25.0.1",
+      "arch": "x64",
+      "vendor": "Eclipse Adoptium",
+      "home_dir": "C:\\Program Files\\Eclipse Adoptium\\jdk-25",
+      "executable": "C:\\Program Files\\Eclipse Adoptium\\jdk-25\\bin\\java.exe",
+      "source": "CUSTOM"
+    }
+  }
+}
+```
+
+### 8.5 `runtime.ensureJava`
+
+Ensures the required Java runtime (`major`, `mc_version`, or `stage_id`) is ready. Returns synchronously with `already_ready: true` when an inspected runtime is already available (and `force` is `false`); otherwise starts or joins a Single-Flight download/extract task (Adoptium Temurin API v3 with Microsoft Build of OpenJDK fallback; optional `CHIFFON_RUNTIME_MIRROR_URL` always verified against official SHA-256; 512 MB cap; Zip Slip / Tar Slip protection; atomic directory publish).
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-42",
+  "method": "runtime.ensureJava",
+  "params": {
+    "mc_version": "26.1.2",
+    "force": false
+  }
+}
+```
+
+**Response (`already_ready: false`):**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-42",
+  "result": {
+    "already_ready": false,
+    "task_id": "runtime-550e8400-e29b-41d4-a716-446655440000",
+    "type": "runtime",
+    "stage_id": null,
+    "major": 25,
+    "shared_key": "runtime:java:25:windows:x64",
+    "status": "RUNNING",
+    "phase": "PREPARING",
+    "cancellable": true,
+    "started_at": "2026-12-28T08:00:00Z"
+  }
+}
+```
+
+### 8.6 `install.ensure`
+
+Ensures the shared Minecraft client and mod loader (`vanilla`, `fabric`, or `neoforge`) are installed under `<data_dir>/shared/` via `GameInstallAdapter`. Accepts either `stage_id` or explicit `mc_version` / `loader` / `loader_version`. Returns synchronously with `already_installed: true` when `.chiffon-installed.json` and `<version_id>.json` are valid and `force` is `false`; otherwise starts or joins a Single-Flight install task.
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-43",
+  "method": "install.ensure",
+  "params": {
+    "mc_version": "1.21.1",
+    "loader": "neoforge",
+    "loader_version": "21.1.268",
+    "force": false
+  }
+}
+```
+
+**Response (`already_installed: false`):**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-43",
+  "result": {
+    "already_installed": false,
+    "task_id": "install-550e8400-e29b-41d4-a716-446655440001",
+    "type": "install",
+    "stage_id": null,
+    "version_id": "1.21.1-neoforge-21.1.268",
+    "mc_version": "1.21.1",
+    "loader": "neoforge",
+    "loader_version": "21.1.268",
+    "shared_key": "game:1.21.1:neoforge:21.1.268",
+    "status": "RUNNING",
+    "phase": "PREPARING",
+    "cancellable": true,
+    "started_at": "2026-12-28T08:00:05Z"
+  }
+}
+```
+
+### 8.7 `task.cancel`
+
+Unified cancellation entry point routing `task_id` across active `sync`, `runtime`, and `install` tasks (`sync.cancel` remains fully supported for backward compatibility). Returns `TASK_NOT_FOUND` (`-32050`) if `task_id` is unknown or already finished.
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-44",
+  "method": "task.cancel",
+  "params": {
+    "task_id": "runtime-550e8400-e29b-41d4-a716-446655440000"
+  }
+}
+```
+
+**Response:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-44",
+  "result": {
+    "task_id": "runtime-550e8400-e29b-41d4-a716-446655440000",
+    "type": "runtime",
+    "accepted": true,
+    "already_cancelling": false,
+    "status": "CANCELLED",
+    "phase": "DOWNLOADING"
+  }
+}
+```

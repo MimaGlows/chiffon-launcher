@@ -341,6 +341,15 @@ public final class SyncService {
         }
     }
 
+    public boolean ownsTask(String taskId) {
+        if (taskId == null) {
+            return false;
+        }
+        synchronized (managerLock) {
+            return activeByTaskId.containsKey(taskId);
+        }
+    }
+
     public StageRuntimeState getStageRuntimeState(String stageId) {
         if (stageId == null) {
             return StageRuntimeState.IDLE;

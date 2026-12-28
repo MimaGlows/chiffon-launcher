@@ -9,6 +9,17 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
+import dev.chiffon.launcher.adapter.GameInstallAdapter;
+import dev.chiffon.launcher.adapter.HmclGameInstallAdapter;
+import dev.chiffon.launcher.config.LauncherConfigStore;
+import dev.chiffon.launcher.install.GameInstallService;
+import dev.chiffon.launcher.runtime.DefaultRuntimeCatalogProvider;
+import dev.chiffon.launcher.runtime.JavaRuntimeInspector;
+import dev.chiffon.launcher.runtime.RuntimeArchiveExtractor;
+import dev.chiffon.launcher.runtime.RuntimeCatalogProvider;
+import dev.chiffon.launcher.runtime.RuntimePlatform;
+import dev.chiffon.launcher.runtime.RuntimeService;
+import dev.chiffon.launcher.shared.SharedResourceCoordinator;
 import dev.chiffon.launcher.source.SourceRecord;
 import dev.chiffon.launcher.source.SourceService;
 import dev.chiffon.launcher.source.SourceStore;
@@ -54,6 +65,7 @@ public final class JsonRpcServer {
     private static final int STATE_SCHEMA_VERSION = 1;
     private static final int STAGE_REFRESH_POOL_SIZE = 4;
     private static final int STATUS_QUERY_POOL_SIZE = 4;
+    private static final int RUNTIME_INSPECT_POOL_SIZE = 2;
 
     private final Gson gson = new GsonBuilder()
             .disableHtmlEscaping()
@@ -67,8 +79,13 @@ public final class JsonRpcServer {
     private final StageService stageService;
     private final ServerStatusService serverStatusService;
     private final SyncService syncService;
+    private final LauncherConfigStore configStore;
+    private final SharedResourceCoordinator sharedResourceCoordinator;
+    private final RuntimeService runtimeService;
+    private final GameInstallService gameInstallService;
     private final ExecutorService stageRefreshExecutor;
     private final ExecutorService statusQueryExecutor;
+    private final ExecutorService runtimeInspectExecutor;
     private volatile boolean shuttingDown;
 
     private final Object outputLock = new Object();
@@ -150,8 +167,34 @@ public final class JsonRpcServer {
         this.outputWriter = null;
         this.notificationSink = null;
         this.syncService = new SyncService(sourceService.store(), this::emitNotification);
+        Clock clock = Clock.systemUTC();
+        this.configStore = new LauncherConfigStore(this.dataDir);
+        this.sharedResourceCoordinator = new SharedResourceCoordinator();
+        this.runtimeService = new RuntimeService(
+                this.dataDir,
+                sourceService.store(),
+                this.configStore,
+                this.sharedResourceCoordinator,
+                clock,
+                this::emitNotification,
+                ProgressThrottler.DEFAULT_WINDOW_MS
+        );
+        GameInstallAdapter installAdapter = new HmclGameInstallAdapter(
+                this.dataDir.resolve("shared"),
+                this.cacheDir,
+                clock
+        );
+        this.gameInstallService = new GameInstallService(
+                sourceService.store(),
+                installAdapter,
+                this.sharedResourceCoordinator,
+                clock,
+                this::emitNotification,
+                ProgressThrottler.DEFAULT_WINDOW_MS
+        );
         this.stageRefreshExecutor = createStageRefreshExecutor();
         this.statusQueryExecutor = createStatusQueryExecutor();
+        this.runtimeInspectExecutor = createRuntimeInspectExecutor();
     }
 
     public JsonRpcServer(
@@ -193,6 +236,46 @@ public final class JsonRpcServer {
             int maxConcurrentSyncs,
             int maxQueuedSyncs
     ) {
+        this(
+                sidecarVersion,
+                dataDir,
+                dataDirMode,
+                cacheDir,
+                outputWriter,
+                notificationSink,
+                progressThrottleMs,
+                commitOperationHookSupplier,
+                preDownloadTestHook,
+                maxConcurrentSyncs,
+                maxQueuedSyncs,
+                null,
+                null,
+                null,
+                null,
+                RuntimeService.DEFAULT_MAX_ARCHIVE_BYTES,
+                null
+        );
+    }
+
+    public JsonRpcServer(
+            String sidecarVersion,
+            Path dataDir,
+            String dataDirMode,
+            Path cacheDir,
+            Writer outputWriter,
+            Consumer<String> notificationSink,
+            long progressThrottleMs,
+            Supplier<TransactionCommitter.OperationHook> commitOperationHookSupplier,
+            Runnable preDownloadTestHook,
+            int maxConcurrentSyncs,
+            int maxQueuedSyncs,
+            RuntimePlatform runtimePlatform,
+            JavaRuntimeInspector runtimeInspector,
+            RuntimeCatalogProvider runtimeCatalogProvider,
+            GameInstallAdapter gameInstallAdapter,
+            long maxRuntimeArchiveBytes,
+            Path hostJavaHomeOverride
+    ) {
         this.sidecarVersion = Objects.requireNonNull(sidecarVersion, "sidecarVersion");
         this.dataDir = Objects.requireNonNull(dataDir, "dataDir").toAbsolutePath().normalize();
         this.dataDirMode = Objects.requireNonNull(dataDirMode, "dataDirMode");
@@ -218,6 +301,50 @@ public final class JsonRpcServer {
                 maxQueuedSyncs,
                 this.stageService::recordFallbackChangelog
         );
+        this.configStore = new LauncherConfigStore(this.dataDir);
+        this.sharedResourceCoordinator = new SharedResourceCoordinator();
+
+        RuntimePlatform effectivePlatform = runtimePlatform != null ? runtimePlatform : RuntimePlatform.detectCurrent();
+        JavaRuntimeInspector effectiveInspector = runtimeInspector != null
+                ? runtimeInspector
+                : new JavaRuntimeInspector(effectivePlatform);
+        RuntimeCatalogProvider effectiveCatalog = runtimeCatalogProvider != null
+                ? runtimeCatalogProvider
+                : new DefaultRuntimeCatalogProvider();
+
+        this.runtimeService = new RuntimeService(
+                this.dataDir,
+                store,
+                this.configStore,
+                this.sharedResourceCoordinator,
+                effectivePlatform,
+                effectiveInspector,
+                effectiveCatalog,
+                new RuntimeArchiveExtractor(),
+                java.net.http.HttpClient.newBuilder()
+                        .connectTimeout(java.time.Duration.ofSeconds(15))
+                        .followRedirects(java.net.http.HttpClient.Redirect.NORMAL)
+                        .build(),
+                clock,
+                this::emitNotification,
+                progressThrottleMs,
+                maxRuntimeArchiveBytes,
+                hostJavaHomeOverride
+        );
+
+        GameInstallAdapter effectiveInstallAdapter = gameInstallAdapter != null
+                ? gameInstallAdapter
+                : new HmclGameInstallAdapter(this.dataDir.resolve("shared"), this.cacheDir, clock);
+
+        this.gameInstallService = new GameInstallService(
+                store,
+                effectiveInstallAdapter,
+                this.sharedResourceCoordinator,
+                clock,
+                this::emitNotification,
+                progressThrottleMs
+        );
+
         this.sourceService = new SourceService(
                 store,
                 verifier,
@@ -237,6 +364,7 @@ public final class JsonRpcServer {
         );
         this.stageRefreshExecutor = createStageRefreshExecutor();
         this.statusQueryExecutor = createStatusQueryExecutor();
+        this.runtimeInspectExecutor = createRuntimeInspectExecutor();
     }
 
     private static ExecutorService createStageRefreshExecutor() {
@@ -257,6 +385,15 @@ public final class JsonRpcServer {
         });
     }
 
+    private static ExecutorService createRuntimeInspectExecutor() {
+        AtomicInteger counter = new AtomicInteger(0);
+        return Executors.newFixedThreadPool(RUNTIME_INSPECT_POOL_SIZE, r -> {
+            Thread t = new Thread(r, "chiffon-runtime-inspect-" + counter.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
     public SyncService syncService() {
         return syncService;
     }
@@ -267,6 +404,18 @@ public final class JsonRpcServer {
 
     public ServerStatusService serverStatusService() {
         return serverStatusService;
+    }
+
+    public RuntimeService runtimeService() {
+        return runtimeService;
+    }
+
+    public GameInstallService gameInstallService() {
+        return gameInstallService;
+    }
+
+    public SharedResourceCoordinator sharedResourceCoordinator() {
+        return sharedResourceCoordinator;
     }
 
     public record DispatchOutcome(String responseJson, boolean shouldShutdown) {
@@ -378,6 +527,28 @@ public final class JsonRpcServer {
             );
             return false;
         }
+        if ("runtime.detectJava".equals(method)) {
+            dispatchAsyncMethod(
+                    runtimeInspectExecutor,
+                    method,
+                    id,
+                    isNotification,
+                    request.get("params"),
+                    this::handleRuntimeDetectJava
+            );
+            return false;
+        }
+        if ("runtime.setCustomJava".equals(method)) {
+            dispatchAsyncMethod(
+                    runtimeInspectExecutor,
+                    method,
+                    id,
+                    isNotification,
+                    request.get("params"),
+                    this::handleRuntimeSetCustomJava
+            );
+            return false;
+        }
 
         DispatchOutcome outcome = handleLine(line);
         if (outcome.responseJson() != null) {
@@ -446,16 +617,24 @@ public final class JsonRpcServer {
         shuttingDown = true;
         stageRefreshExecutor.shutdown();
         statusQueryExecutor.shutdownNow();
+        runtimeInspectExecutor.shutdownNow();
         syncService.initiateShutdown();
+        runtimeService.initiateShutdown();
+        gameInstallService.initiateShutdown();
+        sharedResourceCoordinator.cancelAll();
     }
 
     /**
-     * Waits up to {@code timeoutMs} milliseconds for in-flight sync tasks and async stage refresh tasks
-     * to finish rollback, commit, or cleanup.
+     * Waits up to {@code timeoutMs} milliseconds for in-flight sync, runtime, install, and async stage
+     * refresh tasks to finish rollback, commit, or cleanup.
      */
     public boolean awaitShutdown(long timeoutMs) {
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
         boolean syncDrained = syncService.awaitShutdown(timeoutMs);
+        long remainingForShared = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+        boolean sharedDrained = sharedResourceCoordinator.shutdownAndAwait(remainingForShared);
+        runtimeService.closeScheduler();
+        gameInstallService.closeScheduler();
         long remainingMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
         boolean stageDrained;
         try {
@@ -467,7 +646,7 @@ public final class JsonRpcServer {
         if (!stageDrained) {
             stageRefreshExecutor.shutdownNow();
         }
-        return syncDrained && stageDrained;
+        return syncDrained && sharedDrained && stageDrained;
     }
 
     public DispatchOutcome handleLine(String line) {
@@ -553,6 +732,21 @@ public final class JsonRpcServer {
                 case "sync.cancel" -> new DispatchOutcome(
                         isNotification ? null : resultJson(id, handleSyncCancel(params)),
                         false);
+                case "task.cancel" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleTaskCancel(params)),
+                        false);
+                case "runtime.detectJava" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleRuntimeDetectJava(params)),
+                        false);
+                case "runtime.setCustomJava" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleRuntimeSetCustomJava(params)),
+                        false);
+                case "runtime.ensureJava" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleRuntimeEnsureJava(params)),
+                        false);
+                case "install.ensure" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleInstallEnsure(params)),
+                        false);
                 case "status.queryServer" -> new DispatchOutcome(
                         isNotification ? null : resultJson(id, handleStatusQueryServer(params)),
                         false);
@@ -612,7 +806,17 @@ public final class JsonRpcServer {
         result.addProperty("data_dir", dataDir.toString());
         result.addProperty("data_dir_mode", dataDirMode);
         result.add("stages", toStagesJsonArray(stages));
-        result.add("active_tasks", syncService.snapshotActiveTasks());
+        JsonArray activeTasks = new JsonArray();
+        for (JsonElement el : syncService.snapshotActiveTasks()) {
+            activeTasks.add(el);
+        }
+        for (JsonElement el : runtimeService.snapshotActiveTasks()) {
+            activeTasks.add(el);
+        }
+        for (JsonElement el : gameInstallService.snapshotActiveTasks()) {
+            activeTasks.add(el);
+        }
+        result.add("active_tasks", activeTasks);
         return result;
     }
 
@@ -738,6 +942,77 @@ public final class JsonRpcServer {
         return syncService.cancel(taskId);
     }
 
+    private JsonObject handleTaskCancel(JsonObject params) {
+        String rawTaskId = requireStringParam(params, "task_id");
+        String taskId = rawTaskId.trim();
+        if (taskId.isEmpty()) {
+            throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Missing required string parameter 'task_id'");
+        }
+        if (syncService.ownsTask(taskId)) {
+            return syncService.cancel(taskId);
+        }
+        if (runtimeService.ownsTask(taskId)) {
+            return runtimeService.cancel(taskId);
+        }
+        if (gameInstallService.ownsTask(taskId)) {
+            return gameInstallService.cancel(taskId);
+        }
+        JsonObject details = new JsonObject();
+        details.addProperty("task_id", taskId);
+        throw new RpcException(RpcErrorCode.TASK_NOT_FOUND, "Task not found: '" + taskId + "'", details);
+    }
+
+    private JsonObject handleRuntimeDetectJava(JsonObject params) {
+        if (shuttingDown) {
+            throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
+        }
+        Integer major = optionalNullableIntParam(params, "major");
+        String mcVersion = optionalStringParam(params, "mc_version");
+        String stageId = optionalStringParam(params, "stage_id");
+        return runtimeService.detectJava(new RuntimeService.DetectRequest(major, mcVersion, stageId));
+    }
+
+    private JsonObject handleRuntimeSetCustomJava(JsonObject params) {
+        if (shuttingDown) {
+            throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
+        }
+        int major = requireIntParam(params, "major");
+        if (!params.has("path")) {
+            throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Missing required parameter 'path' (string or null)");
+        }
+        String path = optionalStringParam(params, "path");
+        return runtimeService.setCustomJava(new RuntimeService.SetCustomRequest(major, path));
+    }
+
+    private JsonObject handleRuntimeEnsureJava(JsonObject params) {
+        if (shuttingDown) {
+            throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
+        }
+        Integer major = optionalNullableIntParam(params, "major");
+        String mcVersion = optionalStringParam(params, "mc_version");
+        String stageId = optionalStringParam(params, "stage_id");
+        boolean force = optionalBooleanParam(params, "force", false);
+        return runtimeService.ensureJava(new RuntimeService.EnsureRequest(major, mcVersion, stageId, force));
+    }
+
+    private JsonObject handleInstallEnsure(JsonObject params) {
+        if (shuttingDown) {
+            throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
+        }
+        String stageId = optionalStringParam(params, "stage_id");
+        String mcVersion = optionalStringParam(params, "mc_version");
+        String loader = optionalStringParam(params, "loader");
+        String loaderVersion = optionalStringParam(params, "loader_version");
+        boolean force = optionalBooleanParam(params, "force", false);
+        return gameInstallService.ensure(new GameInstallService.EnsureRequest(
+                stageId,
+                mcVersion,
+                loader,
+                loaderVersion,
+                force
+        ));
+    }
+
     private JsonObject handleStatusQueryServer(JsonObject params) {
         if (shuttingDown) {
             throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
@@ -807,9 +1082,22 @@ public final class JsonRpcServer {
     }
 
     private static int optionalIntParam(JsonObject params, String key, int defaultValue) {
+        Integer value = optionalNullableIntParam(params, key);
+        return value == null ? defaultValue : value;
+    }
+
+    private static int requireIntParam(JsonObject params, String key) {
+        Integer value = optionalNullableIntParam(params, key);
+        if (value == null) {
+            throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Missing required integer parameter '" + key + "'");
+        }
+        return value;
+    }
+
+    private static Integer optionalNullableIntParam(JsonObject params, String key) {
         JsonElement el = params.get(key);
         if (el == null || el.isJsonNull()) {
-            return defaultValue;
+            return null;
         }
         if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) {
             throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Parameter '" + key + "' must be an integer");
