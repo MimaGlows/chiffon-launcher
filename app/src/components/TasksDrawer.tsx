@@ -1,6 +1,5 @@
 import { Layers, X } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useEffect } from "react";
 import {
   useActiveTaskIds,
   useSidecarStore,
@@ -113,15 +112,6 @@ function TaskDrawerItem({ taskId }: { taskId: string }) {
 export function TasksDrawer({ open, onClose }: TasksDrawerProps) {
   const taskIds = useActiveTaskIds();
   const prefersReducedMotion = useReducedMotion();
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
 
   return (
     <AnimatePresence>

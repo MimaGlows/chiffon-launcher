@@ -2,19 +2,29 @@ import { Check, Download, Package, RefreshCw, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useSidecarStore, useStageById } from "../store/sidecarStore";
 import { formatBytes } from "../utils/format";
+import { ErrorNotice } from "./ErrorNotice";
 import { SanitizedMarkdown } from "./SanitizedMarkdown";
 
 interface PlanModalProps {
   stageId: string | null;
   onClose: () => void;
+  onOpenDiagnostics: () => void;
 }
 
-export function PlanModal({ stageId, onClose }: PlanModalProps) {
+export function PlanModal({
+  stageId,
+  onClose,
+  onOpenDiagnostics,
+}: PlanModalProps) {
   const stage = useStageById(stageId);
   const plan = useSidecarStore((s) =>
     stageId ? s.plansByStage[stageId] : undefined,
   );
-  const busy = useSidecarStore((s) => s.busy);
+  const planError = useSidecarStore((s) =>
+    stageId ? (s.planErrorsByStage[stageId] ?? null) : null,
+  );
+  const pendingActions = useSidecarStore((s) => s.pendingActions);
+  const isReady = useSidecarStore((s) => s.lifecycle?.state === "READY");
   const planStage = useSidecarStore((s) => s.planStage);
   const saveOptionalSelections = useSidecarStore(
     (s) => s.saveOptionalSelections,
@@ -39,20 +49,11 @@ export function PlanModal({ stageId, onClose }: PlanModalProps) {
     setGroupDraft(next);
   }, [plan]);
 
-  useEffect(() => {
-    if (!stageId) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [stageId, onClose]);
-
   if (!stageId || !stage) return null;
 
-  const isPlanning = Boolean(busy[`plan:${stageId}`]);
-  const isSavingOpt = Boolean(busy[`opt:${stageId}`]);
-  const isApplying = Boolean(busy[`apply:${stageId}`]);
+  const isPlanning = Boolean(pendingActions[`plan:${stageId}`]);
+  const isSavingOpt = Boolean(pendingActions[`opt:${stageId}`]);
+  const isApplying = Boolean(pendingActions[`apply:${stageId}`]);
   const isSyncing = stage.state === "SYNCING";
 
   const handleSaveOptional = async () => {
@@ -92,9 +93,9 @@ export function PlanModal({ stageId, onClose }: PlanModalProps) {
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              disabled={isPlanning}
+              disabled={!isReady || isPlanning}
               onClick={() => void planStage(stageId)}
-              className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/10 disabled:opacity-45"
+              className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <RefreshCw
                 className={`h-3 w-3 ${isPlanning ? "animate-spin" : ""}`}
@@ -113,13 +114,39 @@ export function PlanModal({ stageId, onClose }: PlanModalProps) {
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+          {stage.last_error?.code === "PLAN_STALE" && (
+            <ErrorNotice
+              error={stage.last_error}
+              variant="inline"
+              extraAction={{
+                label: isPlanning ? "演练中…" : "一键重新演练",
+                onClick: () => void planStage(stageId),
+                disabled: !isReady || isPlanning,
+              }}
+              onOpenDiagnostics={onOpenDiagnostics}
+            />
+          )}
+
+          {planError && (
+            <ErrorNotice
+              error={planError}
+              variant="inline"
+              onRetry={
+                planError.retryable ? () => void planStage(stageId) : undefined
+              }
+              retryLabel="重新演练"
+              retryDisabled={!isReady || isPlanning}
+              onOpenDiagnostics={onOpenDiagnostics}
+            />
+          )}
+
           {isPlanning && !plan ? (
             <div className="py-12 text-center text-zinc-400">
               正在校验签名并计算增量差异…
             </div>
           ) : !plan ? (
-            <div className="py-12 text-center text-zinc-500">
-              未能获取演练结果，请点击右上角「重新演练」或查看诊断日志。
+            <div className="py-8 text-center text-zinc-500">
+              尚未获取到演练结果，请点击「重新演练」重试或检查诊断日志。
             </div>
           ) : (
             <>
@@ -260,9 +287,9 @@ export function PlanModal({ stageId, onClose }: PlanModalProps) {
           {plan && plan.optional_groups.length > 0 ? (
             <button
               type="button"
-              disabled={isSyncing || isSavingOpt || isPlanning}
+              disabled={!isReady || isSyncing || isSavingOpt || isPlanning}
               onClick={() => void handleSaveOptional()}
-              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-45"
+              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
             >
               {isSavingOpt ? "保存中…" : "保存可选包设置"}
             </button>
@@ -281,9 +308,9 @@ export function PlanModal({ stageId, onClose }: PlanModalProps) {
             {plan && (
               <button
                 type="button"
-                disabled={isSyncing || isApplying}
+                disabled={!isReady || isSyncing || isApplying}
                 onClick={() => void handleApplyWithVersion()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-45"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>

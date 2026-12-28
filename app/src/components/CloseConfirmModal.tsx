@@ -3,7 +3,7 @@ import { useSidecarStore } from "../store/sidecarStore";
 
 export function CloseConfirmModal() {
   const closePrompt = useSidecarStore((s) => s.closePrompt);
-  const isClosing = useSidecarStore((s) => Boolean(s.busy.close));
+  const isClosing = useSidecarStore((s) => Boolean(s.pendingActions.close));
   const dismissClosePrompt = useSidecarStore((s) => s.dismissClosePrompt);
   const confirmClose = useSidecarStore((s) => s.confirmClose);
 

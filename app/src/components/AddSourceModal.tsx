@@ -1,16 +1,22 @@
-import { AlertTriangle, CheckCircle2, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { CheckCircle2, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { useSidecarStore } from "../store/sidecarStore";
+import { ErrorNotice } from "./ErrorNotice";
 
 interface AddSourceModalProps {
   open: boolean;
   onClose: () => void;
+  onOpenDiagnostics: () => void;
 }
 
-export function AddSourceModal({ open, onClose }: AddSourceModalProps) {
+export function AddSourceModal({
+  open,
+  onClose,
+  onOpenDiagnostics,
+}: AddSourceModalProps) {
   const inspectResult = useSidecarStore((s) => s.inspectResult);
   const inspectError = useSidecarStore((s) => s.inspectError);
-  const busy = useSidecarStore((s) => s.busy);
+  const pendingActions = useSidecarStore((s) => s.pendingActions);
   const isReady = useSidecarStore((s) => s.lifecycle?.state === "READY");
   const inspectSource = useSidecarStore((s) => s.inspectSource);
   const trustSource = useSidecarStore((s) => s.trustSource);
@@ -22,15 +28,6 @@ export function AddSourceModal({ open, onClose }: AddSourceModalProps) {
   const [displayName, setDisplayName] = useState("");
   const [stageIdInput, setStageIdInput] = useState("");
   const [confirmKeyRotation, setConfirmKeyRotation] = useState(false);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
 
   useEffect(() => {
     if (inspectResult) {
@@ -176,24 +173,31 @@ export function AddSourceModal({ open, onClose }: AddSourceModalProps) {
               </span>
               <button
                 type="submit"
-                disabled={!isReady || Boolean(busy.inspect)}
-                className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-sky-400 disabled:opacity-45"
+                disabled={!isReady || Boolean(pendingActions.inspect)}
+                className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-45"
               >
-                {busy.inspect ? "正在探测…" : "探测签名"}
+                {pendingActions.inspect ? "正在探测…" : "探测签名"}
               </button>
             </div>
           </form>
 
           {inspectError && (
-            <div className="rounded-lg border border-red-500/35 bg-red-950/50 p-3 text-red-200 select-text">
-              <div className="flex items-center gap-1.5 font-semibold">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>探测/信任失败 [{inspectError.code}]</span>
-              </div>
-              <p className="mt-1 text-[11px] text-red-200/90">
-                {inspectError.message}
-              </p>
-            </div>
+            <ErrorNotice
+              error={inspectError}
+              variant="inline"
+              onRetry={
+                inspectError.retryable && releaseUrl.trim() && publicKey.trim()
+                  ? () =>
+                      void inspectSource({
+                        release_url: releaseUrl.trim(),
+                        public_key: publicKey.trim(),
+                        stage_url: stageUrl.trim() || undefined,
+                      })
+                  : undefined
+              }
+              retryDisabled={!isReady || Boolean(pendingActions.inspect)}
+              onOpenDiagnostics={onOpenDiagnostics}
+            />
           )}
 
           {inspectResult && (
@@ -287,13 +291,14 @@ export function AddSourceModal({ open, onClose }: AddSourceModalProps) {
                 <button
                   type="button"
                   disabled={
-                    Boolean(busy.trust) ||
+                    !isReady ||
+                    Boolean(pendingActions.trust) ||
                     (needsRotationConfirm && !confirmKeyRotation)
                   }
                   onClick={() => void handleTrust()}
                   className="rounded-lg bg-emerald-500 px-4 py-1.5 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  {busy.trust ? "正在保存…" : "确认信任并添加"}
+                  {pendingActions.trust ? "正在保存…" : "确认信任并添加"}
                 </button>
               </div>
             </div>

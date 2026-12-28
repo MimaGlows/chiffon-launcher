@@ -1,17 +1,20 @@
 import {
-  AlertTriangle,
+  AlertOctagon,
   BookOpen,
   Code2,
   Download,
   ExternalLink,
   Globe,
+  Loader2,
   MessageCircle,
   MessageSquareText,
   MessagesSquare,
   Pin,
   Plus,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
+  Terminal,
   Trash2,
   Tv,
   WifiOff,
@@ -27,9 +30,12 @@ import {
   useStagePresentation,
 } from "../store/sidecarStore";
 import type { StageAnnouncement, StageLink, StageSummary } from "../types/ipc";
+import { isSecurityErrorCode, resolveErrorMessage } from "../utils/errorMessages";
 import { formatDateLabel } from "../utils/format";
 import { resolveStageTheme } from "../utils/themeColor";
+import { ErrorNotice } from "./ErrorNotice";
 import { SanitizedMarkdown } from "./SanitizedMarkdown";
+import { ServerStatusBadge } from "./ServerStatusBadge";
 import { StageBackground } from "./StageBackground";
 import { StageLogo } from "./StageLogo";
 
@@ -38,6 +44,7 @@ interface StageViewProps {
   onOpenPlan: (stageId: string) => void;
   onOpenRemove: (stage: StageSummary) => void;
   onOpenTasks: () => void;
+  onOpenDiagnostics: () => void;
 }
 
 const LINK_ICON_MAP: Record<string, ComponentType<{ className?: string }>> = {
@@ -107,25 +114,33 @@ function StageActionBar({
   onOpenPlan,
   onOpenRemove,
   onOpenTasks,
+  onOpenDiagnostics,
 }: {
   stage: StageSummary;
   onOpenPlan: (stageId: string) => void;
   onOpenRemove: (stage: StageSummary) => void;
   onOpenTasks: () => void;
+  onOpenDiagnostics: () => void;
 }) {
   const activeTask = useStageActiveTask(stage.stage_id);
   const isRefreshing = useSidecarStore(
     (s) => Boolean(s.stageRefreshing[stage.stage_id]),
   );
   const isApplying = useSidecarStore(
-    (s) => Boolean(s.busy[`apply:${stage.stage_id}`]),
+    (s) => Boolean(s.pendingActions[`apply:${stage.stage_id}`]),
+  );
+  const isPlanning = useSidecarStore(
+    (s) => Boolean(s.pendingActions[`plan:${stage.stage_id}`]),
   );
   const isReady = useSidecarStore((s) => s.lifecycle?.state === "READY");
   const applyStage = useSidecarStore((s) => s.applyStage);
   const refreshStage = useSidecarStore((s) => s.refreshStage);
+  const planStage = useSidecarStore((s) => s.planStage);
 
   const isSyncing = stage.state === "SYNCING" || Boolean(activeTask);
   const isError = stage.state === "ERROR" && !isSyncing;
+  const lastError = stage.last_error;
+  const lastErrorInfo = lastError ? resolveErrorMessage(lastError) : null;
 
   const progressPct = activeTask
     ? activeTask.bytes_total && activeTask.bytes_total > 0
@@ -134,7 +149,10 @@ function StageActionBar({
           Math.round((activeTask.bytes_done / activeTask.bytes_total) * 100),
         )
       : activeTask.total > 0
-        ? Math.min(100, Math.round((activeTask.completed / activeTask.total) * 100))
+        ? Math.min(
+            100,
+            Math.round((activeTask.completed / activeTask.total) * 100),
+          )
         : 0
     : 0;
 
@@ -151,7 +169,7 @@ function StageActionBar({
     }
   } else if (isSyncing) {
     primaryLabel = "同步中…";
-  } else if (isError) {
+  } else if (isError && lastError?.retryable) {
     primaryLabel = "重试同步";
   }
 
@@ -163,6 +181,11 @@ function StageActionBar({
     void applyStage(stage.stage_id);
   };
 
+  const handleReplanFromStale = () => {
+    void planStage(stage.stage_id);
+    onOpenPlan(stage.stage_id);
+  };
+
   return (
     <div className="relative z-20 flex shrink-0 flex-wrap items-center gap-3 border-t border-white/10 bg-[#0A0D13]/92 px-6 py-3.5">
       {/* Secondary actions (fixed layout — immutable by server stage.json) */}
@@ -171,7 +194,7 @@ function StageActionBar({
           type="button"
           disabled={!isReady}
           onClick={() => onOpenPlan(stage.stage_id)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.05] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-white/10 disabled:opacity-40"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.05] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <SlidersHorizontal className="h-3.5 w-3.5" />
           <span>演练与可选包</span>
@@ -181,7 +204,7 @@ function StageActionBar({
           type="button"
           disabled={!isReady || isRefreshing}
           onClick={() => void refreshStage(stage.stage_id, "force")}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.05] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-white/10 disabled:opacity-40"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.05] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <RefreshCw
             className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`}
@@ -193,28 +216,68 @@ function StageActionBar({
           type="button"
           disabled={!isReady || isSyncing}
           onClick={() => onOpenRemove(stage)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/25 bg-red-500/[0.07] px-3 py-2 text-xs font-medium text-red-200 transition-colors hover:border-red-500/40 hover:bg-red-500/15 disabled:opacity-40"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/25 bg-red-500/[0.07] px-3 py-2 text-xs font-medium text-red-200 transition-colors hover:border-red-500/40 hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <Trash2 className="h-3.5 w-3.5" />
           <span>移除源</span>
         </button>
       </div>
 
-      {/* Live status hint / error summary */}
-      <div className="min-w-0 flex-1 px-2 text-right text-xs">
+      {/* Live status hint / structured sync error closure */}
+      <div className="flex min-w-0 flex-1 items-center justify-end gap-2 px-2 text-right text-xs">
         {activeTask ? (
           <span className="inline-block max-w-full truncate text-zinc-300">
             {activeTask.status === "QUEUED"
               ? `等待并发槽位 · 队列第 ${activeTask.queue_position ?? "?"} 位`
               : `${activeTask.phase}${activeTask.current_item ? ` · ${activeTask.current_item}` : ""}`}
           </span>
-        ) : stage.last_error ? (
-          <span
-            className="inline-block max-w-full truncate text-red-300"
-            title={`[${stage.last_error.code}] ${stage.last_error.message}`}
-          >
-            [{stage.last_error.code}] {stage.last_error.message}
-          </span>
+        ) : lastError && lastErrorInfo ? (
+          <div className="flex min-w-0 items-center justify-end gap-2">
+            <span
+              className={`truncate ${
+                lastErrorInfo.severity === "info"
+                  ? "text-sky-300"
+                  : lastErrorInfo.severity === "warning"
+                    ? "text-amber-300"
+                    : "text-red-300"
+              }`}
+              title={`[${lastError.code}] ${lastErrorInfo.guidance}\n${lastError.message}`}
+            >
+              {lastErrorInfo.title}
+            </span>
+
+            {lastError.code === "OPTIONAL_SELECTION_REQUIRED" && (
+              <button
+                type="button"
+                disabled={!isReady}
+                onClick={() => onOpenPlan(stage.stage_id)}
+                className="shrink-0 rounded-md border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+              >
+                配置可选包
+              </button>
+            )}
+
+            {lastError.code === "PLAN_STALE" && (
+              <button
+                type="button"
+                disabled={!isReady || isPlanning}
+                onClick={handleReplanFromStale}
+                className="shrink-0 rounded-md border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+              >
+                {isPlanning ? "演练中…" : "重新演练"}
+              </button>
+            )}
+
+            {isSecurityErrorCode(lastError.code) && (
+              <button
+                type="button"
+                onClick={onOpenDiagnostics}
+                className="shrink-0 rounded-md border border-red-400/40 bg-red-500/15 px-2.5 py-1 text-[11px] font-medium text-red-200 hover:bg-red-500/25"
+              >
+                查看诊断日志
+              </button>
+            )}
+          </div>
         ) : (
           <span className="text-zinc-500">
             {stage.last_synced_version
@@ -224,7 +287,7 @@ function StageActionBar({
         )}
       </div>
 
-      {/* Primary sync CTA (no fake Launch button in M2.2) */}
+      {/* Primary sync CTA (no fake Launch button in M2) */}
       <button
         type="button"
         disabled={!isReady || isApplying}
@@ -253,17 +316,28 @@ export function StageView({
   onOpenPlan,
   onOpenRemove,
   onOpenTasks,
+  onOpenDiagnostics,
 }: StageViewProps) {
+  const lifecycle = useSidecarStore((s) => s.lifecycle);
+  const hasHydratedState = useSidecarStore((s) => s.hasHydratedState);
   const selectedStageId = useSidecarStore((s) => s.selectedStageId);
   const stage = useStageById(selectedStageId);
   const presentationResult = useStagePresentation(selectedStageId);
   const stageError = useStageError(selectedStageId);
+  const isStageRefreshing = useSidecarStore((s) =>
+    selectedStageId ? Boolean(s.stageRefreshing[selectedStageId]) : false,
+  );
+  const isRestartingReq = useSidecarStore((s) =>
+    Boolean(s.pendingActions.restart),
+  );
   const dismissedKey = useSidecarStore((s) =>
     selectedStageId ? s.dismissedBannerKeys[selectedStageId] : undefined,
   );
   const dismissStageBanner = useSidecarStore((s) => s.dismissStageBanner);
   const refreshStage = useSidecarStore((s) => s.refreshStage);
-  const isReady = useSidecarStore((s) => s.lifecycle?.state === "READY");
+  const restartSidecar = useSidecarStore((s) => s.restartSidecar);
+
+  const isReady = lifecycle?.state === "READY";
 
   const theme = useMemo(
     () =>
@@ -283,7 +357,99 @@ export function StageView({
     });
   }, [presentationResult?.presentation.announcements]);
 
-  // Empty stage when no sources are subscribed
+  // 1. CRASHED recovery card
+  if (lifecycle?.state === "CRASHED") {
+    return (
+      <main
+        className="relative flex flex-1 flex-col items-center justify-center overflow-hidden bg-[#090C11] px-6 text-center"
+        style={theme.cssVariables}
+      >
+        <div className="w-full max-w-md space-y-4 rounded-xl border border-red-500/35 bg-[#10141D] p-6 shadow-2xl">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl border border-red-500/35 bg-red-500/15 text-red-300">
+            <AlertOctagon className="h-6 w-6" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-base font-semibold text-white">
+              Java 侧车已意外停止
+            </h1>
+            <p className="text-xs leading-relaxed text-zinc-400">
+              自动重启已达到上限（{lifecycle.restart_count}/
+              {lifecycle.max_restarts}）。请查看诊断日志排查原因，或尝试手动重启侧车。
+            </p>
+          </div>
+          {lifecycle.last_error && (
+            <div className="rounded-lg border border-white/10 bg-black/45 px-3 py-2 text-left font-mono text-[11px] text-red-200 break-words select-text">
+              {lifecycle.last_error}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+            <button
+              type="button"
+              disabled={isRestartingReq}
+              onClick={() => void restartSidecar()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-45"
+            >
+              <RotateCcw
+                className={`h-3.5 w-3.5 ${isRestartingReq ? "animate-spin" : ""}`}
+              />
+              <span>{isRestartingReq ? "正在重启侧车…" : "重启侧车"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenDiagnostics}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-white/12"
+            >
+              <Terminal className="h-3.5 w-3.5" />
+              <span>查看日志</span>
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  // 2. STARTING / pre-hydration loading state (prevents flashing empty stage before first system.getState)
+  const isBootLoading =
+    !hasHydratedState &&
+    (!lifecycle ||
+      lifecycle.state === "STARTING" ||
+      lifecycle.state === "STOPPED" ||
+      lifecycle.state === "RESTARTING" ||
+      lifecycle.state === "READY");
+
+  if (isBootLoading) {
+    return (
+      <main
+        className="relative flex flex-1 flex-col items-center justify-center overflow-hidden bg-[#090C11] px-6 text-center"
+        style={theme.cssVariables}
+      >
+        <div
+          className="pointer-events-none absolute inset-0"
+          style={{
+            backgroundImage: `radial-gradient(ellipse 55% 45% at 50% 45%, rgba(${theme.accentRgb}, 0.14), transparent 70%)`,
+          }}
+        />
+        <div className="relative z-10 flex flex-col items-center space-y-3">
+          <Loader2
+            className="h-7 w-7 animate-spin"
+            style={{ color: theme.accent }}
+          />
+          <div className="space-y-1">
+            <p className="text-sm font-medium text-zinc-200">
+              {lifecycle?.state === "RESTARTING"
+                ? "正在重新连接 Java 侧车…"
+                : "正在启动 Java 侧车并加载舞台…"}
+            </p>
+            <p className="text-xs text-zinc-500">
+              正在同步本地订阅源与签名缓存状态
+            </p>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  // 3. Genuine empty stage after initial state hydration
   if (!stage) {
     return (
       <main
@@ -315,7 +481,7 @@ export function StageView({
             type="button"
             disabled={!isReady}
             onClick={onOpenAddSource}
-            className="inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold transition-opacity hover:opacity-95 disabled:opacity-45"
+            className="inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-45"
             style={{
               backgroundColor: theme.accent,
               color: theme.accentForeground,
@@ -335,36 +501,38 @@ export function StageView({
     stage.display_name;
   const subtitle =
     presentationResult?.subtitle?.trim() ||
+    presentationResult?.server_address?.trim() ||
     presentationResult?.quick_play_address?.trim() ||
     stage.pack_id;
 
   const isStaleOffline = presentationResult?.status === "STALE_OFFLINE";
-  const banner = stageError
-    ? {
-        key: `err:${stageError.code}:${stageError.message}`,
-        kind: "error" as const,
-        code: stageError.code,
-        message: stageError.message,
-      }
-    : isStaleOffline
-      ? {
-          key: `stale:${presentationResult.fetched_at ?? ""}:${presentationResult.refresh_error?.code ?? ""}`,
-          kind: "stale" as const,
-          code: presentationResult.refresh_error?.code ?? "STALE_OFFLINE",
-          message:
-            presentationResult.refresh_error?.message ??
-            "无法连接远端，当前显示已校验的本地舞台缓存。",
-        }
+  const isUncachedNetworkError =
+    !presentationResult && stageError?.code === "NETWORK_ERROR";
+
+  const staleBannerKey = isStaleOffline
+    ? `stale:${presentationResult.fetched_at ?? ""}:${presentationResult.refresh_error?.code ?? ""}`
+    : null;
+  const errorBannerKey =
+    stageError && !isUncachedNetworkError
+      ? `err:${stageError.code}:${stageError.message}`
       : null;
 
-  const showBanner = Boolean(banner && dismissedKey !== banner.key);
+  const showErrorBanner = Boolean(
+    stageError && errorBannerKey && dismissedKey !== errorBannerKey,
+  );
+  const showStaleBanner = Boolean(
+    !showErrorBanner &&
+      isStaleOffline &&
+      staleBannerKey &&
+      dismissedKey !== staleBannerKey,
+  );
 
   return (
     <main
       className="relative flex flex-1 flex-col overflow-hidden bg-[#090C11]"
       style={theme.cssVariables}
     >
-      {/* Slot 1: Verified background slideshow + static dark scrims */}
+      {/* Slot 1: Verified background slideshow + static dark scrims (no flicker during background conditional refresh) */}
       <StageBackground
         stageId={stage.stage_id}
         backgrounds={presentationResult?.presentation.backgrounds ?? []}
@@ -374,46 +542,51 @@ export function StageView({
         accentRgb={theme.accentRgb}
       />
 
-      {/* Top dismissible STALE_OFFLINE / stageError banner */}
-      {showBanner && banner && (
+      {/* Top dismissible error / security warning banner */}
+      {showErrorBanner && stageError && errorBannerKey && (
+        <div className="relative z-20 mx-6 mt-4">
+          <ErrorNotice
+            error={stageError}
+            variant="banner"
+            cachePreservedHint={Boolean(presentationResult)}
+            onRetry={
+              stageError.retryable
+                ? () => void refreshStage(stage.stage_id, "force")
+                : undefined
+            }
+            retryDisabled={!isReady || isStageRefreshing}
+            onOpenDiagnostics={onOpenDiagnostics}
+            onDismiss={() => dismissStageBanner(stage.stage_id, errorBannerKey)}
+          />
+        </div>
+      )}
+
+      {/* Top dismissible amber STALE_OFFLINE banner (preserves cached stage) */}
+      {showStaleBanner && presentationResult && staleBannerKey && (
         <div
-          className={`relative z-20 mx-6 mt-4 flex items-center gap-2.5 rounded-lg border px-3.5 py-2 text-xs ${
-            banner.kind === "error"
-              ? "border-red-500/40 bg-red-950/80 text-red-100"
-              : "border-amber-500/35 bg-amber-950/75 text-amber-100"
-          }`}
+          role="status"
+          className="relative z-20 mx-6 mt-4 flex items-center gap-2.5 rounded-lg border border-amber-500/35 bg-amber-950/75 px-3.5 py-2 text-xs text-amber-100"
         >
-          {banner.kind === "error" ? (
-            <AlertTriangle className="h-4 w-4 shrink-0 text-red-300" />
-          ) : (
-            <WifiOff className="h-4 w-4 shrink-0 text-amber-300" />
-          )}
+          <WifiOff className="h-4 w-4 shrink-0 text-amber-300" />
           <div className="min-w-0 flex-1">
-            <span className="font-semibold">
-              {banner.kind === "error" ? "舞台更新受阻" : "离线缓存展示"}
-            </span>
+            <span className="font-semibold">当前处于离线缓存模式</span>
             <span className="mx-1.5 opacity-50">·</span>
-            <span className="font-mono text-[11px] opacity-85">
-              [{banner.code}]
-            </span>{" "}
-            <span className="opacity-90">{banner.message}</span>
-            {banner.kind === "error" && presentationResult && (
-              <span className="ml-1.5 opacity-75">
-                （已保留上一次校验通过的舞台缓存）
-              </span>
-            )}
+            <span className="opacity-90">
+              无法连接远端更新源，正展示上一次校验通过的本地舞台缓存。
+            </span>
           </div>
           <button
             type="button"
+            disabled={!isReady || isStageRefreshing}
             onClick={() => void refreshStage(stage.stage_id, "force")}
-            className="shrink-0 rounded border border-white/15 bg-white/10 px-2 py-0.5 text-[11px] hover:bg-white/15"
+            className="shrink-0 rounded border border-white/15 bg-white/10 px-2.5 py-0.5 text-[11px] font-medium hover:bg-white/15 disabled:opacity-45"
           >
             重试
           </button>
           <button
             type="button"
-            onClick={() => dismissStageBanner(stage.stage_id, banner.key)}
-            aria-label="关闭提示"
+            onClick={() => dismissStageBanner(stage.stage_id, staleBannerKey)}
+            aria-label="关闭离线提示"
             className="shrink-0 rounded p-0.5 opacity-75 hover:bg-white/10 hover:opacity-100"
           >
             <X className="h-3.5 w-3.5" />
@@ -423,7 +596,7 @@ export function StageView({
 
       {/* Main 5-slot canvas (Slots 2, 3, 4) */}
       <div className="relative z-10 flex min-h-0 flex-1 flex-col justify-between gap-5 px-7 pt-7 pb-5">
-        {/* Slot 2: Logo + Title + Subtitle + Version badges */}
+        {/* Slot 2: Logo + Title + Subtitle + Version badges + Optional ServerStatusBadge */}
         <section className="flex flex-wrap items-start gap-4">
           <StageLogo
             localPath={presentationResult?.presentation.logo?.local_path}
@@ -432,13 +605,21 @@ export function StageView({
             size="lg"
           />
           <div className="min-w-0 flex-1 space-y-1.5">
-            <div className="flex flex-wrap items-baseline gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               <h1 className="text-2xl font-bold tracking-tight text-white drop-shadow-sm">
                 {title}
               </h1>
               {presentationResult?.revision != null && (
                 <span className="rounded border border-white/12 bg-black/40 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
                   rev.{presentationResult.revision}
+                </span>
+              )}
+              {isStageRefreshing && presentationResult && (
+                <span
+                  className="inline-flex items-center text-zinc-400"
+                  title="正在后台检查舞台更新…"
+                >
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
                 </span>
               )}
             </div>
@@ -473,54 +654,73 @@ export function StageView({
                     远端 v{stage.last_known_version}
                   </span>
                 )}
+              <ServerStatusBadge
+                stageId={stage.stage_id}
+                serverAddress={presentationResult?.server_address}
+              />
             </div>
           </div>
         </section>
 
-        {/* Middle/Lower content row: Slot 3 (Announcements) + Slot 4 (External Links) */}
+        {/* Middle/Lower content row: inline first-time NETWORK_ERROR retry card OR Slot 3 + Slot 4 */}
         <section className="flex min-h-0 flex-1 flex-col justify-end gap-3.5">
-          {/* Slot 3: Internally scrollable Announcements card */}
-          <div className="flex max-h-[340px] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-white/10 bg-[#0C1018]/82 shadow-xl">
-            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] px-4 py-2.5">
-              <div className="flex items-center gap-2">
-                <span
-                  className="h-3 w-1 rounded-full"
-                  style={{ backgroundColor: theme.accent }}
-                />
-                <h2 className="text-xs font-semibold tracking-wider text-zinc-200">
-                  服务器公告
-                </h2>
-              </div>
-              {presentationResult?.announcements_source ===
-                "RELEASE_CHANGELOG" && (
-                <span className="rounded-full border border-white/12 bg-white/[0.06] px-2.5 py-0.5 text-[10px] font-medium text-zinc-300">
-                  来自版本更新日志
-                </span>
-              )}
+          {isUncachedNetworkError && stageError ? (
+            <div className="w-full max-w-xl">
+              <ErrorNotice
+                error={stageError}
+                variant="card"
+                onRetry={() => void refreshStage(stage.stage_id, "force")}
+                retryLabel={isStageRefreshing ? "重试中…" : "重新加载舞台"}
+                retryDisabled={!isReady || isStageRefreshing}
+                onOpenDiagnostics={onOpenDiagnostics}
+              />
             </div>
+          ) : (
+            <>
+              {/* Slot 3: Internally scrollable Announcements card */}
+              <div className="flex max-h-[340px] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-white/10 bg-[#0C1018]/82 shadow-xl">
+                <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] px-4 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="h-3 w-1 rounded-full"
+                      style={{ backgroundColor: theme.accent }}
+                    />
+                    <h2 className="text-xs font-semibold tracking-wider text-zinc-200">
+                      服务器公告
+                    </h2>
+                  </div>
+                  {presentationResult?.announcements_source ===
+                    "RELEASE_CHANGELOG" && (
+                    <span className="rounded-full border border-white/12 bg-white/[0.06] px-2.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                      来自版本更新日志
+                    </span>
+                  )}
+                </div>
 
-            <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5 select-text">
-              {sortedAnnouncements.length === 0 ? (
-                <p className="py-6 text-center text-xs text-zinc-500">
-                  暂无服务器公告
-                </p>
-              ) : (
-                sortedAnnouncements.map((item) => (
-                  <AnnouncementEntry key={item.id} item={item} />
-                ))
-              )}
-            </div>
-          </div>
-
-          {/* Slot 4: External link pills */}
-          {presentationResult &&
-            presentationResult.presentation.links.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2">
-                {presentationResult.presentation.links.map((link, idx) => (
-                  <LinkPill key={`${link.url}-${idx}`} link={link} />
-                ))}
+                <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5 select-text">
+                  {sortedAnnouncements.length === 0 ? (
+                    <p className="py-6 text-center text-xs text-zinc-500">
+                      暂无服务器公告
+                    </p>
+                  ) : (
+                    sortedAnnouncements.map((item) => (
+                      <AnnouncementEntry key={item.id} item={item} />
+                    ))
+                  )}
+                </div>
               </div>
-            )}
+
+              {/* Slot 4: External link pills */}
+              {presentationResult &&
+                presentationResult.presentation.links.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {presentationResult.presentation.links.map((link, idx) => (
+                      <LinkPill key={`${link.url}-${idx}`} link={link} />
+                    ))}
+                  </div>
+                )}
+            </>
+          )}
         </section>
       </div>
 
@@ -530,6 +730,7 @@ export function StageView({
         onOpenPlan={onOpenPlan}
         onOpenRemove={onOpenRemove}
         onOpenTasks={onOpenTasks}
+        onOpenDiagnostics={onOpenDiagnostics}
       />
     </main>
   );

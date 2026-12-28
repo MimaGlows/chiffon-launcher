@@ -14,6 +14,7 @@ import {
   rpcInspectSource,
   rpcPing,
   rpcPlanSync,
+  rpcQueryServer,
   rpcRefreshStage,
   rpcRemoveStage,
   rpcSetOptionalSelections,
@@ -31,6 +32,7 @@ import type {
   PlatformInfo,
   ProgressEventPayload,
   RpcError,
+  ServerStatusResult,
   SourceInspectResult,
   StagePresentation,
   StageRecord,
@@ -56,6 +58,7 @@ export type {
   PlatformInfo,
   ProgressEventPayload,
   RpcError,
+  ServerStatusResult,
   SourceInspectResult,
   StagePresentation,
   StageRecord,
@@ -73,8 +76,25 @@ export type {
 export { normalizeRpcError, sidecarCall };
 
 const MAX_EVENT_LOGS = 150;
+const LOCAL_STATUS_FORCE_COOLDOWN_MS = 5000;
 let nextLogId = 1;
+
+// Monotonic per-stage generation tokens to discard stale out-of-order responses
+// and late responses after `source.remove` (even if the same stage_id is later re-added).
 const stageRefreshSeq: Record<string, number> = {};
+const serverStatusSeq: Record<string, number> = {};
+
+function nextRefreshGen(stageId: string): number {
+  const next = (stageRefreshSeq[stageId] ?? 0) + 1;
+  stageRefreshSeq[stageId] = next;
+  return next;
+}
+
+function nextStatusGen(stageId: string): number {
+  const next = (serverStatusSeq[stageId] ?? 0) + 1;
+  serverStatusSeq[stageId] = next;
+  return next;
+}
 
 function nowTimeLabel(): string {
   return new Date().toLocaleTimeString("en-GB", { hour12: false });
@@ -92,24 +112,44 @@ function sortTasks(tasks: TaskSummary[]): TaskSummary[] {
   });
 }
 
+function pruneRecord<T>(
+  record: Record<string, T>,
+  validIds: Set<string>,
+): Record<string, T> {
+  const next: Record<string, T> = {};
+  for (const [id, val] of Object.entries(record)) {
+    if (validIds.has(id)) {
+      next[id] = val;
+    }
+  }
+  return next;
+}
+
 interface SidecarStoreState {
   platform: PlatformInfo | null;
   systemInfo: SystemInfoResponse | null;
   lifecycle: LifecycleSnapshot | null;
+  hasHydratedState: boolean;
   stages: StageSummary[];
   selectedStageId: string | null;
   activeTasks: TaskSummary[];
   stagePresentations: Record<string, StageRefreshResult>;
   stageErrors: Record<string, RpcError | null>;
   stageRefreshing: Record<string, boolean>;
+  serverStatusByStage: Record<string, ServerStatusResult>;
+  serverStatusChecking: Record<string, boolean>;
+  serverStatusErrors: Record<string, RpcError | null>;
+  serverStatusCooldownUntil: Record<string, number>;
   dismissedBannerKeys: Record<string, string>;
   plansByStage: Record<string, SyncPlanResult>;
+  planErrorsByStage: Record<string, RpcError | null>;
   inspectResult: SourceInspectResult | null;
   inspectError: RpcError | null;
   stderrLogs: string[];
   stderrOpen: boolean;
   closePrompt: { activeTaskCount: number } | null;
   eventLogs: LogEntry[];
+  pendingActions: Record<string, boolean>;
   busy: Record<string, boolean>;
 
   pushLog: (level: LogEntry["level"], summary: string, detail?: string) => void;
@@ -129,6 +169,10 @@ interface SidecarStoreState {
     policy: StageRefreshPolicy,
     options?: { silentError?: boolean },
   ) => Promise<StageRefreshResult | null>;
+  queryServerStatus: (
+    stageId: string,
+    options?: { force?: boolean; timeoutMs?: number },
+  ) => Promise<ServerStatusResult | null>;
   ping: () => Promise<void>;
   restartSidecar: () => Promise<void>;
   fetchStderrLogs: () => Promise<void>;
@@ -161,8 +205,11 @@ interface SidecarStoreState {
 }
 
 export const useSidecarStore = create<SidecarStoreState>((set, get) => {
-  const setBusy = (key: string, value: boolean) =>
-    set((s) => ({ busy: { ...s.busy, [key]: value } }));
+  const setPending = (key: string, value: boolean) =>
+    set((s) => {
+      const next = { ...s.pendingActions, [key]: value };
+      return { pendingActions: next, busy: next };
+    });
 
   const logError = (action: string, err: unknown): RpcError => {
     const norm = normalizeRpcError(err);
@@ -178,20 +225,27 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
     platform: null,
     systemInfo: null,
     lifecycle: null,
+    hasHydratedState: false,
     stages: [],
     selectedStageId: null,
     activeTasks: [],
     stagePresentations: {},
     stageErrors: {},
     stageRefreshing: {},
+    serverStatusByStage: {},
+    serverStatusChecking: {},
+    serverStatusErrors: {},
+    serverStatusCooldownUntil: {},
     dismissedBannerKeys: {},
     plansByStage: {},
+    planErrorsByStage: {},
     inspectResult: null,
     inspectError: null,
     stderrLogs: [],
     stderrOpen: false,
     closePrompt: null,
     eventLogs: [],
+    pendingActions: {},
     busy: {},
 
     pushLog: (level, summary, detail) =>
@@ -413,7 +467,7 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
     },
 
     refreshState: async (options) => {
-      setBusy("refreshState", true);
+      setPending("refreshState", true);
       try {
         const res = await rpcGetState();
         const prevSelected = get().selectedStageId;
@@ -423,22 +477,23 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
             : (res.stages[0]?.stage_id ?? null);
 
         set((s) => {
-          // Prune presentation/error cache entries for stages no longer present
           const validIds = new Set(res.stages.map((st) => st.stage_id));
-          const nextPresentations: Record<string, StageRefreshResult> = {};
-          for (const [id, val] of Object.entries(s.stagePresentations)) {
-            if (validIds.has(id)) nextPresentations[id] = val;
-          }
-          const nextErrors: Record<string, RpcError | null> = {};
-          for (const [id, val] of Object.entries(s.stageErrors)) {
-            if (validIds.has(id)) nextErrors[id] = val;
-          }
-
           return {
+            hasHydratedState: true,
             stages: res.stages,
             selectedStageId: nextSelected,
-            stagePresentations: nextPresentations,
-            stageErrors: nextErrors,
+            stagePresentations: pruneRecord(s.stagePresentations, validIds),
+            stageErrors: pruneRecord(s.stageErrors, validIds),
+            stageRefreshing: pruneRecord(s.stageRefreshing, validIds),
+            serverStatusByStage: pruneRecord(s.serverStatusByStage, validIds),
+            serverStatusChecking: pruneRecord(s.serverStatusChecking, validIds),
+            serverStatusErrors: pruneRecord(s.serverStatusErrors, validIds),
+            serverStatusCooldownUntil: pruneRecord(
+              s.serverStatusCooldownUntil,
+              validIds,
+            ),
+            plansByStage: pruneRecord(s.plansByStage, validIds),
+            planErrorsByStage: pruneRecord(s.planErrorsByStage, validIds),
             activeTasks: sortTasks(
               res.active_tasks.map((serverTask) => {
                 const prev = s.activeTasks.find(
@@ -468,7 +523,7 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
 
         if (options?.hydrateStages && nextSelected) {
           void get().hydrateStageTwoPhase(nextSelected);
-          // Populate cached sidebar logos for other stages without network requests
+          // Populate cached sidebar logos for other stages without network requests (never queries server status)
           for (const st of res.stages) {
             if (
               st.stage_id !== nextSelected &&
@@ -483,7 +538,7 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
       } catch (err) {
         logError("system.getState", err);
       } finally {
-        setBusy("refreshState", false);
+        setPending("refreshState", false);
       }
     },
 
@@ -497,8 +552,7 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
     },
 
     refreshStage: async (stageId, policy, options) => {
-      const seq = (stageRefreshSeq[stageId] ?? 0) + 1;
-      stageRefreshSeq[stageId] = seq;
+      const seq = nextRefreshGen(stageId);
 
       if (policy !== "cache_only") {
         set((s) => ({
@@ -516,25 +570,38 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
           return result;
         }
 
-        set((s) => ({
-          stagePresentations: {
-            ...s.stagePresentations,
-            [stageId]: result,
-          },
-          stageErrors: {
-            ...s.stageErrors,
-            [stageId]: null,
-          },
-          stages: s.stages.map((st) =>
-            st.stage_id === stageId
-              ? {
-                  ...st,
-                  stage_revision: result.revision,
-                  stage_theme_color: result.presentation.theme_color,
-                }
-              : st,
-          ),
-        }));
+        const prevStatus = get().serverStatusByStage[stageId];
+        const prevChecking = Boolean(get().serverStatusChecking[stageId]);
+
+        set((s) => {
+          const nextServerStatus = { ...s.serverStatusByStage };
+          const nextServerErrors = { ...s.serverStatusErrors };
+          if (!result.server_address) {
+            delete nextServerStatus[stageId];
+            delete nextServerErrors[stageId];
+          }
+          return {
+            stagePresentations: {
+              ...s.stagePresentations,
+              [stageId]: result,
+            },
+            stageErrors: {
+              ...s.stageErrors,
+              [stageId]: null,
+            },
+            serverStatusByStage: nextServerStatus,
+            serverStatusErrors: nextServerErrors,
+            stages: s.stages.map((st) =>
+              st.stage_id === stageId
+                ? {
+                    ...st,
+                    stage_revision: result.revision,
+                    stage_theme_color: result.presentation.theme_color,
+                  }
+                : st,
+            ),
+          };
+        });
 
         if (policy !== "cache_only") {
           get().pushLog(
@@ -547,6 +614,29 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
                 : `announcements=${result.announcements_source}`,
           );
         }
+
+        // Only query live server status for the currently selected stage when server_address is non-empty.
+        // Never auto-poll unselected stages in the sidebar.
+        if (
+          result.server_address &&
+          get().selectedStageId === stageId &&
+          get().lifecycle?.state === "READY"
+        ) {
+          const addressChanged =
+            Boolean(prevStatus) &&
+            prevStatus.address !== result.server_address;
+          const needsInitialQuery = !prevStatus && !prevChecking;
+          const shouldRefreshOnSelect = policy === "cache_only" && !prevChecking;
+          if (
+            addressChanged ||
+            needsInitialQuery ||
+            shouldRefreshOnSelect ||
+            policy === "force"
+          ) {
+            void get().queryServerStatus(stageId, { force: false });
+          }
+        }
+
         return result;
       } catch (err) {
         const norm = options?.silentError
@@ -580,20 +670,121 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
       }
     },
 
+    queryServerStatus: async (stageId, options) => {
+      const force = Boolean(options?.force);
+      if (get().lifecycle?.state !== "READY") {
+        return null;
+      }
+      if (!get().stages.some((st) => st.stage_id === stageId)) {
+        return null;
+      }
+      if (force) {
+        const until = get().serverStatusCooldownUntil[stageId] ?? 0;
+        if (until > Date.now()) {
+          return null;
+        }
+      }
+
+      const seq = nextStatusGen(stageId);
+      set((s) => ({
+        serverStatusChecking: { ...s.serverStatusChecking, [stageId]: true },
+        serverStatusErrors: { ...s.serverStatusErrors, [stageId]: null },
+        ...(force
+          ? {
+              serverStatusCooldownUntil: {
+                ...s.serverStatusCooldownUntil,
+                [stageId]: Date.now() + LOCAL_STATUS_FORCE_COOLDOWN_MS,
+              },
+            }
+          : {}),
+      }));
+
+      try {
+        const result = await rpcQueryServer({
+          stage_id: stageId,
+          force,
+          timeout_ms: options?.timeoutMs,
+        });
+
+        // Discard stale generation or response for a stage that was removed
+        if (
+          serverStatusSeq[stageId] !== seq ||
+          !get().stages.some((st) => st.stage_id === stageId)
+        ) {
+          return result;
+        }
+
+        set((s) => ({
+          serverStatusByStage: { ...s.serverStatusByStage, [stageId]: result },
+          serverStatusErrors: { ...s.serverStatusErrors, [stageId]: null },
+        }));
+
+        if (force || result.status === "OFFLINE") {
+          get().pushLog(
+            result.status === "OFFLINE" ? "error" : "info",
+            `status.queryServer [${stageId}] -> ${result.status}`,
+            result.status === "ONLINE"
+              ? `${result.online_players ?? "?"}/${result.max_players ?? "?"} latency=${result.latency_ms ?? "n/a"}ms${result.cached ? " (cached)" : ""}`
+              : (result.reason ?? undefined),
+          );
+        }
+        return result;
+      } catch (err) {
+        const norm = logError(`status.queryServer(${stageId})`, err);
+        if (
+          serverStatusSeq[stageId] === seq &&
+          get().stages.some((st) => st.stage_id === stageId)
+        ) {
+          const retryAfterRaw = norm.details?.retry_after_ms;
+          const retryAfterMs =
+            norm.code === "RATE_LIMITED" &&
+            typeof retryAfterRaw === "number" &&
+            Number.isFinite(retryAfterRaw) &&
+            retryAfterRaw > 0
+              ? retryAfterRaw
+              : null;
+
+          set((s) => ({
+            serverStatusErrors: { ...s.serverStatusErrors, [stageId]: norm },
+            ...(retryAfterMs != null
+              ? {
+                  serverStatusCooldownUntil: {
+                    ...s.serverStatusCooldownUntil,
+                    [stageId]: Date.now() + retryAfterMs,
+                  },
+                }
+              : {}),
+          }));
+        }
+        return null;
+      } finally {
+        if (serverStatusSeq[stageId] === seq) {
+          set((s) => ({
+            serverStatusChecking: {
+              ...s.serverStatusChecking,
+              [stageId]: false,
+            },
+          }));
+        }
+      }
+    },
+
     ping: async () => {
-      setBusy("ping", true);
+      if (get().pendingActions.ping) return;
+      setPending("ping", true);
       try {
         const res = await rpcPing();
         get().pushLog("info", "system.ping -> OK", JSON.stringify(res));
       } catch (err) {
         logError("system.ping", err);
       } finally {
-        setBusy("ping", false);
+        setPending("ping", false);
       }
     },
 
     restartSidecar: async () => {
-      setBusy("restart", true);
+      if (get().pendingActions.restart) return;
+      setPending("restart", true);
       try {
         const snap = await restartSidecarProcess();
         set({ lifecycle: snap, activeTasks: [] });
@@ -605,7 +796,7 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
       } catch (err) {
         logError("sidecar_restart", err);
       } finally {
-        setBusy("restart", false);
+        setPending("restart", false);
       }
     },
 
@@ -619,7 +810,8 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
     },
 
     inspectSource: async ({ release_url, public_key, stage_url }) => {
-      setBusy("inspect", true);
+      if (get().pendingActions.inspect) return false;
+      setPending("inspect", true);
       set({ inspectError: null });
       try {
         const res = await rpcInspectSource({
@@ -639,12 +831,13 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
         set({ inspectError: norm });
         return false;
       } finally {
-        setBusy("inspect", false);
+        setPending("inspect", false);
       }
     },
 
     trustSource: async (params) => {
-      setBusy("trust", true);
+      if (get().pendingActions.trust) return false;
+      setPending("trust", true);
       set({ inspectError: null });
       try {
         const res = await rpcTrustSource(params);
@@ -667,16 +860,25 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
         set({ inspectError: norm });
         return false;
       } finally {
-        setBusy("trust", false);
+        setPending("trust", false);
       }
     },
 
     planStage: async (stageId) => {
-      setBusy(`plan:${stageId}`, true);
+      const actionKey = `plan:${stageId}`;
+      if (get().pendingActions[actionKey]) return null;
+      setPending(actionKey, true);
+      set((s) => ({
+        planErrorsByStage: { ...s.planErrorsByStage, [stageId]: null },
+      }));
       try {
         const res = await rpcPlanSync(stageId);
+        if (!get().stages.some((st) => st.stage_id === stageId)) {
+          return res;
+        }
         set((s) => ({
           plansByStage: { ...s.plansByStage, [stageId]: res },
+          planErrorsByStage: { ...s.planErrorsByStage, [stageId]: null },
         }));
         get().pushLog(
           "info",
@@ -685,15 +887,20 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
         );
         return res;
       } catch (err) {
-        logError(`sync.plan(${stageId})`, err);
+        const norm = logError(`sync.plan(${stageId})`, err);
+        set((s) => ({
+          planErrorsByStage: { ...s.planErrorsByStage, [stageId]: norm },
+        }));
         return null;
       } finally {
-        setBusy(`plan:${stageId}`, false);
+        setPending(actionKey, false);
       }
     },
 
     saveOptionalSelections: async (stageId, selections) => {
-      setBusy(`opt:${stageId}`, true);
+      const actionKey = `opt:${stageId}`;
+      if (get().pendingActions[actionKey]) return false;
+      setPending(actionKey, true);
       try {
         const res = await rpcSetOptionalSelections(stageId, selections, true);
         get().pushLog(
@@ -704,15 +911,20 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
         await get().planStage(stageId);
         return true;
       } catch (err) {
-        logError(`sync.setOptionalSelections(${stageId})`, err);
+        const norm = logError(`sync.setOptionalSelections(${stageId})`, err);
+        set((s) => ({
+          planErrorsByStage: { ...s.planErrorsByStage, [stageId]: norm },
+        }));
         return false;
       } finally {
-        setBusy(`opt:${stageId}`, false);
+        setPending(actionKey, false);
       }
     },
 
     applyStage: async (stageId, expectedVersion) => {
-      setBusy(`apply:${stageId}`, true);
+      const actionKey = `apply:${stageId}`;
+      if (get().pendingActions[actionKey]) return false;
+      setPending(actionKey, true);
       try {
         const res = await rpcApplySync(stageId, expectedVersion);
         get().pushLog(
@@ -723,15 +935,22 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
         await get().refreshState();
         return true;
       } catch (err) {
-        logError(`sync.apply(${stageId})`, err);
+        const norm = logError(`sync.apply(${stageId})`, err);
+        set((s) => ({
+          stages: s.stages.map((st) =>
+            st.stage_id === stageId ? { ...st, last_error: norm } : st,
+          ),
+        }));
         return false;
       } finally {
-        setBusy(`apply:${stageId}`, false);
+        setPending(actionKey, false);
       }
     },
 
     cancelTask: async (taskId) => {
-      setBusy(`cancel:${taskId}`, true);
+      const actionKey = `cancel:${taskId}`;
+      if (get().pendingActions[actionKey]) return;
+      setPending(actionKey, true);
       try {
         const res = await rpcCancelSync(taskId);
         get().pushLog(
@@ -743,29 +962,43 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
       } catch (err) {
         logError(`sync.cancel(${taskId})`, err);
       } finally {
-        setBusy(`cancel:${taskId}`, false);
+        setPending(actionKey, false);
       }
     },
 
     removeStage: async (stageId, deleteInstanceFiles) => {
-      setBusy(`remove:${stageId}`, true);
+      const actionKey = `remove:${stageId}`;
+      if (get().pendingActions[actionKey]) return false;
+      setPending(actionKey, true);
       try {
         const res = await rpcRemoveStage({
           stage_id: stageId,
           delete_instance_files: deleteInstanceFiles,
           delete_stage_cache: true,
         });
-        delete stageRefreshSeq[stageId];
+        // Bump generation tokens so any in-flight refresh/status probes for this stage_id are discarded
+        nextRefreshGen(stageId);
+        nextStatusGen(stageId);
         set((s) => {
           const nextPlans = { ...s.plansByStage };
+          const nextPlanErrors = { ...s.planErrorsByStage };
           const nextPresentations = { ...s.stagePresentations };
           const nextErrors = { ...s.stageErrors };
           const nextRefreshing = { ...s.stageRefreshing };
+          const nextServerStatus = { ...s.serverStatusByStage };
+          const nextServerChecking = { ...s.serverStatusChecking };
+          const nextServerErrors = { ...s.serverStatusErrors };
+          const nextServerCooldown = { ...s.serverStatusCooldownUntil };
           const nextDismissed = { ...s.dismissedBannerKeys };
           delete nextPlans[stageId];
+          delete nextPlanErrors[stageId];
           delete nextPresentations[stageId];
           delete nextErrors[stageId];
           delete nextRefreshing[stageId];
+          delete nextServerStatus[stageId];
+          delete nextServerChecking[stageId];
+          delete nextServerErrors[stageId];
+          delete nextServerCooldown[stageId];
           delete nextDismissed[stageId];
 
           const remaining = s.stages.filter((st) => st.stage_id !== stageId);
@@ -777,9 +1010,14 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
           return {
             selectedStageId: nextSelected,
             plansByStage: nextPlans,
+            planErrorsByStage: nextPlanErrors,
             stagePresentations: nextPresentations,
             stageErrors: nextErrors,
             stageRefreshing: nextRefreshing,
+            serverStatusByStage: nextServerStatus,
+            serverStatusChecking: nextServerChecking,
+            serverStatusErrors: nextServerErrors,
+            serverStatusCooldownUntil: nextServerCooldown,
             dismissedBannerKeys: nextDismissed,
           };
         });
@@ -798,17 +1036,18 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
         logError(`source.remove(${stageId})`, err);
         return false;
       } finally {
-        setBusy(`remove:${stageId}`, false);
+        setPending(actionKey, false);
       }
     },
 
     confirmClose: async () => {
-      setBusy("close", true);
+      if (get().pendingActions.close) return;
+      setPending("close", true);
       try {
         await confirmAppClose();
       } catch (err) {
         logError("app_confirm_close", err);
-        setBusy("close", false);
+        setPending("close", false);
       }
     },
   };
@@ -859,5 +1098,43 @@ export function useStagePresentation(
 export function useStageError(
   stageId: string | null | undefined,
 ): RpcError | null {
-  return useSidecarStore((s) => (stageId ? (s.stageErrors[stageId] ?? null) : null));
+  return useSidecarStore((s) =>
+    stageId ? (s.stageErrors[stageId] ?? null) : null,
+  );
+}
+
+/** Fine-grained selector: subscribes to a single stage's SLP server status. */
+export function useStageServerStatus(
+  stageId: string | null | undefined,
+): ServerStatusResult | undefined {
+  return useSidecarStore((s) =>
+    stageId ? s.serverStatusByStage[stageId] : undefined,
+  );
+}
+
+/** Fine-grained selector: subscribes to whether SLP query is active for a single `stage_id`. */
+export function useStageServerStatusChecking(
+  stageId: string | null | undefined,
+): boolean {
+  return useSidecarStore((s) =>
+    stageId ? Boolean(s.serverStatusChecking[stageId]) : false,
+  );
+}
+
+/** Fine-grained selector: subscribes to the local force-refresh cooldown deadline for a `stage_id`. */
+export function useStageServerStatusCooldown(
+  stageId: string | null | undefined,
+): number {
+  return useSidecarStore((s) =>
+    stageId ? (s.serverStatusCooldownUntil[stageId] ?? 0) : 0,
+  );
+}
+
+/** Fine-grained selector: subscribes to the latest SLP query error for a `stage_id`. */
+export function useStageServerStatusError(
+  stageId: string | null | undefined,
+): RpcError | null {
+  return useSidecarStore((s) =>
+    stageId ? (s.serverStatusErrors[stageId] ?? null) : null,
+  );
 }

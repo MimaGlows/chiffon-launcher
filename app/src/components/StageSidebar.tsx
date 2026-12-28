@@ -94,6 +94,7 @@ export function StageSidebar({ onOpenAddSource }: StageSidebarProps) {
   const stages = useSidecarStore((s) => s.stages);
   const selectedStageId = useSidecarStore((s) => s.selectedStageId);
   const selectStage = useSidecarStore((s) => s.selectStage);
+  const hasHydratedState = useSidecarStore((s) => s.hasHydratedState);
   const isReady = useSidecarStore((s) => s.lifecycle?.state === "READY");
 
   return (
@@ -106,7 +107,11 @@ export function StageSidebar({ onOpenAddSource }: StageSidebarProps) {
       </div>
 
       <div className="flex-1 space-y-1 overflow-y-auto px-2 pb-2">
-        {stages.length === 0 ? (
+        {!hasHydratedState ? (
+          <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-5 text-center text-xs text-zinc-500">
+            正在加载源列表…
+          </div>
+        ) : stages.length === 0 ? (
           <div className="rounded-lg border border-dashed border-white/10 px-3 py-5 text-center text-xs text-zinc-500">
             尚未订阅服务器源
           </div>
