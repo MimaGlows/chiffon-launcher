@@ -18,6 +18,7 @@ const SIDECAR_MAIN_CLASS: &str = "dev.chiffon.launcher.sidecar.SidecarMain";
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STAGE_REFRESH_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+pub const STATUS_QUERY_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
 pub const STABLE_RESET_WINDOW: Duration = Duration::from_secs(60);
 pub const MAX_AUTO_RESTARTS: u32 = 3;
@@ -44,6 +45,7 @@ pub const ALLOWED_FRONTEND_RPC_METHODS: &[&str] = &[
     "sync.apply",
     "sync.cancel",
     "sync.setOptionalSelections",
+    "status.queryServer",
 ];
 
 pub fn is_allowed_frontend_rpc_method(method: &str) -> bool {
@@ -53,6 +55,7 @@ pub fn is_allowed_frontend_rpc_method(method: &str) -> bool {
 pub fn rpc_timeout_for_method(method: &str) -> Duration {
     match method {
         "source.refreshStage" => STAGE_REFRESH_RPC_TIMEOUT,
+        "status.queryServer" => STATUS_QUERY_RPC_TIMEOUT,
         _ => DEFAULT_RPC_TIMEOUT,
     }
 }
@@ -1409,6 +1412,7 @@ mod tests {
             "sync.apply",
             "sync.cancel",
             "sync.setOptionalSelections",
+            "status.queryServer",
         ] {
             assert!(
                 is_allowed_frontend_rpc_method(allowed),
@@ -1419,6 +1423,10 @@ mod tests {
         assert_eq!(
             rpc_timeout_for_method("source.refreshStage"),
             Duration::from_secs(120)
+        );
+        assert_eq!(
+            rpc_timeout_for_method("status.queryServer"),
+            Duration::from_secs(10)
         );
         assert_eq!(
             rpc_timeout_for_method("system.ping"),
