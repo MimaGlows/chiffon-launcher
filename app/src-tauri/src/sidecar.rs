@@ -45,6 +45,11 @@ pub const ALLOWED_FRONTEND_RPC_METHODS: &[&str] = &[
     "sync.apply",
     "sync.cancel",
     "sync.setOptionalSelections",
+    "runtime.detectJava",
+    "runtime.setCustomJava",
+    "runtime.ensureJava",
+    "install.ensure",
+    "task.cancel",
     "status.queryServer",
 ];
 
@@ -266,6 +271,56 @@ impl ActiveTaskTracker {
             return;
         }
         self.active.insert(task_id.to_string());
+    }
+
+    fn apply_rpc_result(&mut self, method: &str, result: &Value) {
+        match method {
+            "sync.apply" => {
+                if let Some(task_id) = result
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    self.on_apply_accepted(task_id);
+                }
+            }
+            "runtime.ensureJava" => {
+                let already_ready = result
+                    .get("already_ready")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !already_ready {
+                    if let Some(task_id) = result
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        self.on_apply_accepted(task_id);
+                    }
+                }
+            }
+            "install.ensure" => {
+                let already_installed = result
+                    .get("already_installed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !already_installed {
+                    if let Some(task_id) = result
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        self.on_apply_accepted(task_id);
+                    }
+                }
+            }
+            "system.getState" => {
+                if let Some(tasks) = result.get("active_tasks").and_then(Value::as_array) {
+                    self.sync_from_state(tasks);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn on_progress(&mut self, task_id: &str) {
@@ -1114,17 +1169,9 @@ impl SidecarSupervisor {
 
     fn update_active_tasks_from_rpc_result(&self, method: &str, result: &Value) {
         match method {
-            "sync.apply" => {
-                if let Some(task_id) = result.get("task_id").and_then(Value::as_str) {
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.active_tasks.on_apply_accepted(task_id);
-                }
-            }
-            "system.getState" => {
-                if let Some(tasks) = result.get("active_tasks").and_then(Value::as_array) {
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.active_tasks.sync_from_state(tasks);
-                }
+            "sync.apply" | "runtime.ensureJava" | "install.ensure" | "system.getState" => {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.active_tasks.apply_rpc_result(method, result);
             }
             _ => {}
         }
@@ -1412,6 +1459,11 @@ mod tests {
             "sync.apply",
             "sync.cancel",
             "sync.setOptionalSelections",
+            "runtime.detectJava",
+            "runtime.setCustomJava",
+            "runtime.ensureJava",
+            "install.ensure",
+            "task.cancel",
             "status.queryServer",
         ] {
             assert!(
@@ -1541,6 +1593,64 @@ mod tests {
         // Authoritative sync from system.getState
         tracker.sync_from_state(&[json!({"task_id": "sync-a"}), json!({"task_id": "sync-b"})]);
         assert_eq!(tracker.count(), 2);
+        tracker.clear();
+        assert_eq!(tracker.count(), 0);
+    }
+
+    #[test]
+    fn active_task_tracker_tracks_runtime_and_install_ensure_tasks() {
+        let mut tracker = ActiveTaskTracker::default();
+
+        // already_ready == true / already_installed == true must NOT increment count
+        tracker.apply_rpc_result(
+            "runtime.ensureJava",
+            &json!({ "already_ready": true, "task_id": null }),
+        );
+        tracker.apply_rpc_result(
+            "install.ensure",
+            &json!({ "already_installed": true, "task_id": null }),
+        );
+        assert_eq!(tracker.count(), 0);
+
+        // Async runtime.ensureJava & install.ensure tasks increment count
+        tracker.apply_rpc_result(
+            "runtime.ensureJava",
+            &json!({ "already_ready": false, "task_id": "runtime-1" }),
+        );
+        tracker.apply_rpc_result(
+            "install.ensure",
+            &json!({ "already_installed": false, "task_id": "install-1" }),
+        );
+        tracker.apply_rpc_result("sync.apply", &json!({ "task_id": "sync-1" }));
+        assert_eq!(tracker.count(), 3);
+
+        // Fast finish reordering for runtime task
+        tracker.on_task_finished("runtime-fast");
+        tracker.apply_rpc_result(
+            "runtime.ensureJava",
+            &json!({ "already_ready": false, "task_id": "runtime-fast" }),
+        );
+        assert_eq!(tracker.count(), 3);
+
+        // Finishing runtime & install decrements count
+        tracker.on_task_finished("runtime-1");
+        assert_eq!(tracker.count(), 2);
+        tracker.on_task_finished("install-1");
+        assert_eq!(tracker.count(), 1);
+
+        // system.getState replaces active tasks across sync/runtime/install
+        tracker.apply_rpc_result(
+            "system.getState",
+            &json!({
+                "active_tasks": [
+                    { "task_id": "runtime-2", "type": "runtime" },
+                    { "task_id": "install-2", "type": "install" }
+                ]
+            }),
+        );
+        assert_eq!(tracker.count(), 2);
+
+        // Restart / clear resets active_task_count to 0
         tracker.clear();
         assert_eq!(tracker.count(), 0);
     }
