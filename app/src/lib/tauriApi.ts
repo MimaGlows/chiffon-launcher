@@ -4,6 +4,7 @@ import type {
   LifecycleSnapshot,
   PlatformInfo,
   RpcError,
+  ServerStatusResult,
   SourceInspectResult,
   SourceRemoveResult,
   SourceTrustResult,
@@ -207,4 +208,19 @@ export function rpcApplySync(
 
 export function rpcCancelSync(taskId: string): Promise<SyncCancelResponse> {
   return sidecarCall<SyncCancelResponse>("sync.cancel", { task_id: taskId });
+}
+
+export function rpcQueryServer(params: {
+  stage_id: string;
+  force?: boolean;
+  timeout_ms?: number;
+}): Promise<ServerStatusResult> {
+  const payload: Record<string, unknown> = {
+    stage_id: params.stage_id,
+    force: Boolean(params.force),
+  };
+  if (typeof params.timeout_ms === "number") {
+    payload.timeout_ms = params.timeout_ms;
+  }
+  return sidecarCall<ServerStatusResult>("status.queryServer", payload);
 }

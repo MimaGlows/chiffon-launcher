@@ -1,4 +1,4 @@
-# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3 / M1.4 / M2.1)
+# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3 / M1.4 / M2.1 / M2.3)
 
 Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (**NDJSON**) conforming to **JSON-RPC 2.0**. All logs go strictly to `stderr`.
 
@@ -80,12 +80,14 @@ Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (
 | `INVALID_OPTIONAL_SELECTION` | `-32055` | `false` | Invalid or blank optional group ID in `sync.setOptionalSelections` |
 | `SYNC_FAILED` | `-32056` | `true` | Download verification, staging, commit, or circuit-breaker failure during sync |
 | `PACK_ID_MISMATCH` | `-32057` | `false` | Remote signed `release.json` or `stage.json` `pack_id` does not match the trusted `pack_id` pinned in `sources.json` |
-| `SHUTTING_DOWN` | `-32058` | `false` | Sidecar is shutting down (`system.shutdown` or `stdin` EOF); new `sync.plan`, `sync.apply`, and `source.refreshStage` requests are rejected |
-| `STAGE_MANIFEST_INVALID` | `-32060` | `false` | Invalid `stage.json` JSON, unsupported `schema_version`, invalid `revision`, size > 512 KB, or 5-slot presentation constraint violation |
+| `SHUTTING_DOWN` | `-32058` | `false` | Sidecar is shutting down (`system.shutdown` or `stdin` EOF); new `sync.plan`, `sync.apply`, `source.refreshStage`, and `status.queryServer` requests are rejected |
+| `STAGE_MANIFEST_INVALID` | `-32060` | `false` | Invalid `stage.json` JSON, unsupported `schema_version`, invalid `revision`, invalid `server_address`, size > 512 KB, or 5-slot presentation constraint violation |
 | `STAGE_REPLAY_DETECTED` | `-32061` | `false` | Incoming `stage.json` has `revision < last_revision`, or equal `revision` with a different `manifest_sha256` |
 | `STAGE_ASSET_INVALID` | `-32062` | `false` | Unsupported/disallowed bitmap magic bytes (non-PNG/JPEG/WebP, SVG, GIF, HTML, animated WebP), corrupted header, missing cached asset in `cache_only`, or pixel dimensions outside `1..8192` |
 | `STAGE_ASSET_TOO_LARGE` | `-32063` | `false` | Streaming byte count exceeded limit (`logo > 2 MB`, `background > 10 MB`) |
 | `STAGE_ASSET_HASH_MISMATCH` | `-32064` | `false` | Asset SHA-256 digest does not match declared `AssetRef.sha256` or cached metadata (including local cache tampering) |
+| `RATE_LIMITED` | `-32070` | `true` | `status.queryServer` with `force: true` exceeded the 5-second per-stage refresh cooldown (`details.retry_after_ms`) |
+| `INVALID_SERVER_ADDRESS` | `-32071` | `false` | Server address failed syntax/length/port/unspecified-address validation |
 
 ---
 
@@ -639,6 +641,7 @@ Both the canonical `SPEC.md §7.3` nested `presentation` layout (`background.ima
   "key_id": "key-a-1",
   "updated_at": "2026-12-22T02:00:00Z",
   "display_name": "Example SMP",
+  "server_address": "play.example.com",
   "presentation": {
     "theme_color": "#4F8EF7",
     "logo": { "url": "https://pack.example.com/assets/logo.png", "sha256": "<optional-64-hex>" },
@@ -731,6 +734,7 @@ Both the canonical `SPEC.md §7.3` nested `presentation` layout (`background.ima
     "fetched_at": "2026-12-27T13:00:00Z",
     "display_name": "Example SMP",
     "updated_at": "2026-12-22T02:00:00Z",
+    "server_address": "play.example.com",
     "status_url": null,
     "quick_play_address": null,
     "announcements_source": "STAGE",
@@ -766,4 +770,72 @@ Both the canonical `SPEC.md §7.3` nested `presentation` layout (`background.ima
 
 - `status`: `"UPDATED"` | `"NOT_MODIFIED"` | `"NOT_FOUND"` | `"STALE_OFFLINE"`.
 - `announcements_source`: `"STAGE"` | `"RELEASE_CHANGELOG"` | `"NONE"`.
+- `server_address`: optional nullable top-level `stage.json` field (`host[:port]` or `[ipv6][:port]`, max 259 chars, backward-compatible with `schema_version: 1`; invalid values fail manifest parsing with `STAGE_MANIFEST_INVALID`).
 - Asset `local_path` is an absolute filesystem path pointing to `<data_dir>/cache/stages/<stage_id>/assets/<sha256>.<ext>` (never a `file://` URL).
+
+---
+
+## 7. Optional Minecraft SLP Server Status Query (`status.queryServer`, M2.3)
+
+### 7.1 `status.queryServer`
+
+Queries live *Minecraft: Java Edition* 1.7+ modern Server List Ping (SLP) status over raw `java.net.Socket` (zero Netty dependencies) for the `server_address` declared in the stage's cryptographically verified cached `stage.json`.
+
+- **Address Policy (`ServerAddressParser`)**: accepts domain hostnames, IPv4 literals, and bracketed IPv6 literals (`[::1]:25565`) up to 259 characters; explicitly permits `127.0.0.1`, `::1`, `localhost`, and private LAN IPs while rejecting whitespace, control characters, URL schemes (`://`), `/`, `\`, `?`, `#`, `userinfo@`, ports outside `1..65535`, and unspecified addresses (`0.0.0.0`, `::`, `::ffff:0.0.0.0`).
+- **DNS SRV Resolution**: queries `_minecraft._tcp.<host>` (JNDI DNS `timeout.initial = 1000`, `retries = 1`) **only** when no explicit port is provided and the host is a domain name (not an IP literal). Falls back to direct `host:25565` on failure/timeout. Handshake (`0x00`, state `1`) always transmits the original `host` and `port` for proxy compatibility.
+- **Bounds & Sanitization**:
+  - Strict VarInt decoding (max 5 bytes; rejects negative values and 32-bit overflow).
+  - Pre-allocation response cap: `packetLength` and `jsonLength` are checked `<= 524,288` bytes (512 KB) before allocating any byte array (`OFFLINE`, `reason: "RESPONSE_TOO_LARGE"`).
+  - Total deadline enforced via `System.nanoTime()`, dynamically updating `Socket.setSoTimeout` before every read to defeat slow-drip responses (`OFFLINE`, `reason: "TIMEOUT"`).
+  - Explicitly discards `favicon`, `players.sample`, `forgeData`, and `modinfo`. Flattens string or JSON Chat Component `description` (max depth 16, max 256 nodes), strips `§[0-9a-fk-orA-FK-OR]` and control characters, and caps `motd_plain` to 256 chars and `version_name` to 64 chars.
+  - Optional Ping/Pong (`0x01`) computes `latency_ms`; if Ping/Pong fails or times out after a valid Status Response, still returns `status: "ONLINE"` with `latency_ms: null`.
+- **Anti-Abuse & Thread Isolation**:
+  - `timeout_ms` defaults to `3000`, rejects `<= 0` with `INVALID_PARAMS`, and clamps positive values to `500..5000`.
+  - 15-second in-memory TTL cache keyed by `(stage_id, normalized_address)` for both `ONLINE` and `OFFLINE` results (evicted on `source.remove` and key rotation).
+  - Single-flight coalescing shares one in-flight `CompletableFuture` across concurrent calls for the same `(stage_id, address)`.
+  - `force: true` enforces a 5-second per-`stage_id` cooldown (`RATE_LIMITED` / `-32070` with `details.retry_after_ms`).
+  - Dispatched on a dedicated 4-thread daemon pool independent of `StageService` and `SyncService`; `system.shutdown` calls `shutdownNow()`.
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-30",
+  "method": "status.queryServer",
+  "params": {
+    "stage_id": "example-smp",
+    "force": false,
+    "timeout_ms": 3000
+  }
+}
+```
+
+**Response (`ONLINE`):**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-30",
+  "result": {
+    "stage_id": "example-smp",
+    "status": "ONLINE",
+    "address": "play.example.com",
+    "resolved_host": "mc-node-1.example.com",
+    "resolved_port": 25566,
+    "srv_resolved": true,
+    "online_players": 18,
+    "max_players": 100,
+    "version_name": "Paper 1.21.1",
+    "protocol_version": 767,
+    "motd_plain": "Welcome to Example SMP!",
+    "latency_ms": 34,
+    "reason": null,
+    "checked_at": "2026-12-28T07:30:00Z",
+    "cached": false
+  }
+}
+```
+
+**Response (`OFFLINE` / `NOT_CONFIGURED`):**
+- `status`: `"ONLINE"` | `"OFFLINE"` | `"NOT_CONFIGURED"`.
+- When `status == "OFFLINE"`, `reason` is one of `"TIMEOUT"`, `"CONNECTION_REFUSED"`, `"DNS_FAILED"`, `"RESPONSE_TOO_LARGE"`, `"INVALID_RESPONSE"`, or `"NETWORK_ERROR"`.
+- When `status == "NOT_CONFIGURED"`, `address` and all probe fields are `null` and `cached` is `false`.

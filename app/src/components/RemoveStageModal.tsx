@@ -9,7 +9,8 @@ interface RemoveStageModalProps {
 }
 
 export function RemoveStageModal({ stage, onClose }: RemoveStageModalProps) {
-  const busy = useSidecarStore((s) => s.busy);
+  const pendingActions = useSidecarStore((s) => s.pendingActions);
+  const isReady = useSidecarStore((s) => s.lifecycle?.state === "READY");
   const removeStage = useSidecarStore((s) => s.removeStage);
   const [deleteInstanceFiles, setDeleteInstanceFiles] = useState(false);
 
@@ -17,18 +18,9 @@ export function RemoveStageModal({ stage, onClose }: RemoveStageModalProps) {
     setDeleteInstanceFiles(false);
   }, [stage?.stage_id]);
 
-  useEffect(() => {
-    if (!stage) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [stage, onClose]);
-
   if (!stage) return null;
 
-  const isRemoving = Boolean(busy[`remove:${stage.stage_id}`]);
+  const isRemoving = Boolean(pendingActions[`remove:${stage.stage_id}`]);
 
   const handleConfirm = async () => {
     const ok = await removeStage(stage.stage_id, deleteInstanceFiles);
@@ -96,9 +88,9 @@ export function RemoveStageModal({ stage, onClose }: RemoveStageModalProps) {
           </button>
           <button
             type="button"
-            disabled={isRemoving}
+            disabled={!isReady || isRemoving}
             onClick={() => void handleConfirm()}
-            className="rounded-lg bg-red-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-45"
+            className="rounded-lg bg-red-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-45"
           >
             {isRemoving ? "移除中…" : "确认移除"}
           </button>

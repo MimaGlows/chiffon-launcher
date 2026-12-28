@@ -183,6 +183,68 @@ public final class StageService {
     }
 
     /**
+     * Reads and cryptographically re-verifies the cached {@code stage.json} for {@code stageId}
+     * and returns its optional top-level {@code server_address}.
+     *
+     * <p>Throws {@link RpcErrorCode#STAGE_NOT_FOUND} when {@code stageId} is absent from {@link SourceStore}.
+     * Returns {@link Optional#empty()} when no active verified cache exists or {@code server_address} is unset.
+     */
+    public Optional<String> readVerifiedServerAddress(String stageId) {
+        String validatedStageId = SourceValidators.validateStageId(stageId);
+        return store.withReadLock(() -> {
+            SourceRecord record = store.findByStageId(validatedStageId)
+                    .orElseThrow(() -> stageNotFoundException(validatedStageId));
+            Path stageDir = resolveStageCacheDir(validatedStageId);
+            CacheMeta meta = readMetaQuietly(stageDir);
+            if (meta == null
+                    || !META_STATUS_ACTIVE.equals(meta.status())
+                    || !HashUtil.constantTimeEqualsHex(record.publicKeyFingerprint(), meta.publicKeyFingerprint())) {
+                return Optional.empty();
+            }
+            Path stageFile = resolveContainedFile(stageDir, FILE_STAGE_JSON);
+            Path sigFile = resolveContainedFile(stageDir, FILE_STAGE_SIG);
+            if (!Files.isRegularFile(stageFile) || Files.isSymbolicLink(stageFile)
+                    || !Files.isRegularFile(sigFile) || Files.isSymbolicLink(sigFile)) {
+                return Optional.empty();
+            }
+            try {
+                byte[] rawStageBytes = Files.readAllBytes(stageFile);
+                if (rawStageBytes.length > StageAssetValidator.MAX_STAGE_JSON_BYTES) {
+                    throw new RpcException(
+                            RpcErrorCode.STAGE_MANIFEST_INVALID,
+                            "Cached stage.json exceeds maximum allowed size"
+                    );
+                }
+                if (meta.manifestSha256() != null) {
+                    String actualSha = HashUtil.sha256Hex(rawStageBytes);
+                    if (!HashUtil.constantTimeEqualsHex(meta.manifestSha256(), actualSha)) {
+                        throw new RpcException(
+                                RpcErrorCode.SIGNATURE_INVALID,
+                                "Cached stage.json SHA-256 mismatch for stage '" + validatedStageId + "'"
+                        );
+                    }
+                }
+                byte[] rawSigBytes = Files.readAllBytes(sigFile);
+                String sigText = new String(rawSigBytes, StandardCharsets.UTF_8).trim();
+                PublicKey pinnedKey = decodePinnedPublicKey(record.publicKey());
+                StageManifestParser.VerifiedStageManifest verified = StageManifestParser.verifyAndParse(
+                        rawStageBytes,
+                        sigText,
+                        pinnedKey,
+                        record.packId()
+                );
+                return Optional.ofNullable(verified.manifest().serverAddress());
+            } catch (IOException e) {
+                throw new RpcException(
+                        RpcErrorCode.IO_ERROR,
+                        "Failed to read cached stage.json for '" + validatedStageId + "': " + e.getMessage(),
+                        e
+                );
+            }
+        });
+    }
+
+    /**
      * Atomically records the latest verified {@code release.json} changelog into
      * {@code <data_dir>/cache/stages/<stage_id>/fallback-changelog.json}.
      * Must ONLY be called after {@code release.json} signature verification succeeds
@@ -1563,6 +1625,7 @@ public final class StageService {
         addNullableString(result, "fetched_at", fetchedAt);
         result.addProperty("display_name", manifest.displayName() != null ? manifest.displayName() : record.displayName());
         addNullableString(result, "updated_at", manifest.updatedAt());
+        addNullableString(result, "server_address", manifest.serverAddress());
         addNullableString(result, "status_url", manifest.statusUrl());
         addNullableString(result, "quick_play_address", manifest.quickPlayAddress());
 
@@ -1629,6 +1692,7 @@ public final class StageService {
         addNullableString(result, "fetched_at", fetchedAt);
         result.addProperty("display_name", record.displayName());
         result.add("updated_at", JsonNull.INSTANCE);
+        result.add("server_address", JsonNull.INSTANCE);
         result.add("status_url", JsonNull.INSTANCE);
         result.add("quick_play_address", JsonNull.INSTANCE);
 

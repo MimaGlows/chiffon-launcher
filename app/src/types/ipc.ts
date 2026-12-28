@@ -143,10 +143,40 @@ export interface StageRefreshResult {
   title?: string | null;
   subtitle?: string | null;
   updated_at: string | null;
+  server_address: string | null;
   status_url: string | null;
   quick_play_address: string | null;
   announcements_source: AnnouncementsSource;
   presentation: StagePresentation;
+}
+
+export type ServerStatusState = "ONLINE" | "OFFLINE" | "NOT_CONFIGURED";
+
+export type ServerStatusOfflineReason =
+  | "TIMEOUT"
+  | "CONNECTION_REFUSED"
+  | "DNS_FAILED"
+  | "RESPONSE_TOO_LARGE"
+  | "INVALID_RESPONSE"
+  | "NETWORK_ERROR"
+  | string;
+
+export interface ServerStatusResult {
+  stage_id: string;
+  status: ServerStatusState;
+  address: string | null;
+  resolved_host: string | null;
+  resolved_port: number | null;
+  srv_resolved: boolean;
+  online_players: number | null;
+  max_players: number | null;
+  version_name: string | null;
+  protocol_version: number | null;
+  motd_plain: string | null;
+  latency_ms: number | null;
+  reason: ServerStatusOfflineReason | null;
+  checked_at: string;
+  cached: boolean;
 }
 
 export type TaskStatus = "QUEUED" | "RUNNING" | "CANCELLING" | string;

@@ -24,23 +24,16 @@ export function AboutModal({ open, onClose }: AboutModalProps) {
   const [legalError, setLegalError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    if (!legalTexts) {
-      void getLegalTexts()
-        .then((texts) => {
-          setLegalTexts(texts);
-          setLegalError(null);
-        })
-        .catch((err: unknown) => {
-          setLegalError(err instanceof Error ? err.message : String(err));
-        });
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose, legalTexts]);
+    if (!open || legalTexts) return;
+    void getLegalTexts()
+      .then((texts) => {
+        setLegalTexts(texts);
+        setLegalError(null);
+      })
+      .catch((err: unknown) => {
+        setLegalError(err instanceof Error ? err.message : String(err));
+      });
+  }, [open, legalTexts]);
 
   if (!open) return null;
 

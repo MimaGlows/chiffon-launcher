@@ -40,12 +40,7 @@ export function DiagnosticsDrawer({ open, onClose }: DiagnosticsDrawerProps) {
   useEffect(() => {
     if (!open) return;
     void fetchStderrLogs();
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose, fetchStderrLogs]);
+  }, [open, fetchStderrLogs]);
 
   const isReady = lifecycle?.state === "READY";
 

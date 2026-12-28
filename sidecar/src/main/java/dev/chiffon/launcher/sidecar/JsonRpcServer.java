@@ -13,6 +13,7 @@ import dev.chiffon.launcher.source.SourceRecord;
 import dev.chiffon.launcher.source.SourceService;
 import dev.chiffon.launcher.source.SourceStore;
 import dev.chiffon.launcher.stage.StageService;
+import dev.chiffon.launcher.status.ServerStatusService;
 import dev.chiffon.launcher.storage.DataDirectoryResolver;
 import dev.chiffon.launcher.sync.ProgressThrottler;
 import dev.chiffon.launcher.sync.SyncService;
@@ -52,6 +53,7 @@ public final class JsonRpcServer {
     private static final String JSONRPC_VERSION = "2.0";
     private static final int STATE_SCHEMA_VERSION = 1;
     private static final int STAGE_REFRESH_POOL_SIZE = 4;
+    private static final int STATUS_QUERY_POOL_SIZE = 4;
 
     private final Gson gson = new GsonBuilder()
             .disableHtmlEscaping()
@@ -63,8 +65,10 @@ public final class JsonRpcServer {
     private final Path cacheDir;
     private final SourceService sourceService;
     private final StageService stageService;
+    private final ServerStatusService serverStatusService;
     private final SyncService syncService;
     private final ExecutorService stageRefreshExecutor;
+    private final ExecutorService statusQueryExecutor;
     private volatile boolean shuttingDown;
 
     private final Object outputLock = new Object();
@@ -142,10 +146,12 @@ public final class JsonRpcServer {
         this.cacheDir = Objects.requireNonNull(cacheDir, "cacheDir").toAbsolutePath().normalize();
         this.sourceService = Objects.requireNonNull(sourceService, "sourceService");
         this.stageService = new StageService(sourceService.store());
+        this.serverStatusService = new ServerStatusService(this.stageService);
         this.outputWriter = null;
         this.notificationSink = null;
         this.syncService = new SyncService(sourceService.store(), this::emitNotification);
         this.stageRefreshExecutor = createStageRefreshExecutor();
+        this.statusQueryExecutor = createStatusQueryExecutor();
     }
 
     public JsonRpcServer(
@@ -199,6 +205,7 @@ public final class JsonRpcServer {
         Clock clock = Clock.systemUTC();
 
         this.stageService = new StageService(store, clock);
+        this.serverStatusService = new ServerStatusService(this.stageService);
         this.syncService = new SyncService(
                 store,
                 verifier,
@@ -220,11 +227,16 @@ public final class JsonRpcServer {
                 stageId -> {
                     this.syncService.removeStageRuntimeState(stageId);
                     this.stageService.onStageRemoved(stageId);
+                    this.serverStatusService.onStageRemoved(stageId);
                 },
-                this.stageService::invalidateStageCache,
+                stageId -> {
+                    this.stageService.invalidateStageCache(stageId);
+                    this.serverStatusService.onStageRemoved(stageId);
+                },
                 this.stageService::recordFallbackChangelog
         );
         this.stageRefreshExecutor = createStageRefreshExecutor();
+        this.statusQueryExecutor = createStatusQueryExecutor();
     }
 
     private static ExecutorService createStageRefreshExecutor() {
@@ -236,12 +248,25 @@ public final class JsonRpcServer {
         });
     }
 
+    private static ExecutorService createStatusQueryExecutor() {
+        AtomicInteger counter = new AtomicInteger(0);
+        return Executors.newFixedThreadPool(STATUS_QUERY_POOL_SIZE, r -> {
+            Thread t = new Thread(r, "chiffon-status-query-" + counter.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
     public SyncService syncService() {
         return syncService;
     }
 
     public StageService stageService() {
         return stageService;
+    }
+
+    public ServerStatusService serverStatusService() {
+        return serverStatusService;
     }
 
     public record DispatchOutcome(String responseJson, boolean shouldShutdown) {
@@ -332,47 +357,25 @@ public final class JsonRpcServer {
 
         String method = methodEl.getAsString();
         if ("source.refreshStage".equals(method)) {
-            JsonObject params;
-            try {
-                params = extractParamsObject(request.get("params"));
-            } catch (RpcException e) {
-                if (!isNotification) {
-                    writeRawLine(errorJson(id, e.errorCode(), e.getMessage(), e.details()));
-                }
-                return false;
-            }
-            if (shuttingDown) {
-                if (!isNotification) {
-                    writeRawLine(errorJson(id, RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down", null));
-                }
-                return false;
-            }
-            try {
-                stageRefreshExecutor.execute(() -> {
-                    String responseJson;
-                    try {
-                        JsonObject result = handleSourceRefreshStage(params);
-                        responseJson = isNotification ? null : resultJson(id, result);
-                    } catch (RpcException e) {
-                        responseJson = isNotification ? null : errorJson(id, e.errorCode(), e.getMessage(), e.details());
-                    } catch (Throwable t) {
-                        System.err.println("[chiffon-sidecar] Unhandled error in method source.refreshStage: " + t);
-                        responseJson = isNotification ? null : errorJson(
-                                id,
-                                RpcErrorCode.INTERNAL_ERROR,
-                                "Internal error: " + t.getMessage(),
-                                null
-                        );
-                    }
-                    if (responseJson != null) {
-                        writeRawLine(responseJson);
-                    }
-                });
-            } catch (RejectedExecutionException e) {
-                if (!isNotification) {
-                    writeRawLine(errorJson(id, RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down", null));
-                }
-            }
+            dispatchAsyncMethod(
+                    stageRefreshExecutor,
+                    method,
+                    id,
+                    isNotification,
+                    request.get("params"),
+                    this::handleSourceRefreshStage
+            );
+            return false;
+        }
+        if ("status.queryServer".equals(method)) {
+            dispatchAsyncMethod(
+                    statusQueryExecutor,
+                    method,
+                    id,
+                    isNotification,
+                    request.get("params"),
+                    this::handleStatusQueryServer
+            );
             return false;
         }
 
@@ -383,13 +386,66 @@ public final class JsonRpcServer {
         return outcome.shouldShutdown();
     }
 
+    private void dispatchAsyncMethod(
+            ExecutorService executor,
+            String method,
+            JsonElement id,
+            boolean isNotification,
+            JsonElement rawParams,
+            java.util.function.Function<JsonObject, JsonObject> handler
+    ) {
+        JsonObject params;
+        try {
+            params = extractParamsObject(rawParams);
+        } catch (RpcException e) {
+            if (!isNotification) {
+                writeRawLine(errorJson(id, e.errorCode(), e.getMessage(), e.details()));
+            }
+            return;
+        }
+        if (shuttingDown) {
+            if (!isNotification) {
+                writeRawLine(errorJson(id, RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down", null));
+            }
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                String responseJson;
+                try {
+                    JsonObject result = handler.apply(params);
+                    responseJson = isNotification ? null : resultJson(id, result);
+                } catch (RpcException e) {
+                    responseJson = isNotification ? null : errorJson(id, e.errorCode(), e.getMessage(), e.details());
+                } catch (Throwable t) {
+                    System.err.println("[chiffon-sidecar] Unhandled error in method " + method + ": " + t);
+                    responseJson = isNotification ? null : errorJson(
+                            id,
+                            RpcErrorCode.INTERNAL_ERROR,
+                            "Internal error: " + t.getMessage(),
+                            null
+                    );
+                }
+                if (responseJson != null) {
+                    writeRawLine(responseJson);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            if (!isNotification) {
+                writeRawLine(errorJson(id, RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down", null));
+            }
+        }
+    }
+
     /**
-     * Marks shutdown, stops accepting new async {@code source.refreshStage} jobs, and requests cancellation
-     * on all active sync tasks (respecting {@code COMMITTING}).
+     * Marks shutdown, stops accepting new async {@code source.refreshStage} / {@code status.queryServer} jobs,
+     * immediately interrupts any in-flight SLP probes via {@link ExecutorService#shutdownNow()}, and requests
+     * cancellation on all active sync tasks (respecting {@code COMMITTING}).
      */
     public void initiateShutdown() {
         shuttingDown = true;
         stageRefreshExecutor.shutdown();
+        statusQueryExecutor.shutdownNow();
         syncService.initiateShutdown();
     }
 
@@ -496,6 +552,9 @@ public final class JsonRpcServer {
                         false);
                 case "sync.cancel" -> new DispatchOutcome(
                         isNotification ? null : resultJson(id, handleSyncCancel(params)),
+                        false);
+                case "status.queryServer" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleStatusQueryServer(params)),
                         false);
                 default -> new DispatchOutcome(
                         isNotification ? null : errorJson(id, RpcErrorCode.METHOD_NOT_FOUND, "Method not found: " + method, null),
@@ -677,6 +736,16 @@ public final class JsonRpcServer {
     private JsonObject handleSyncCancel(JsonObject params) {
         String taskId = requireStringParam(params, "task_id");
         return syncService.cancel(taskId);
+    }
+
+    private JsonObject handleStatusQueryServer(JsonObject params) {
+        if (shuttingDown) {
+            throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
+        }
+        String stageId = requireStringParam(params, "stage_id");
+        boolean force = optionalBooleanParam(params, "force", false);
+        int timeoutMs = optionalIntParam(params, "timeout_ms", ServerStatusService.DEFAULT_TIMEOUT_MS);
+        return serverStatusService.queryServer(new ServerStatusService.QueryRequest(stageId, force, timeoutMs));
     }
 
     private JsonArray toStagesJsonArray(List<SourceRecord> stages) {
