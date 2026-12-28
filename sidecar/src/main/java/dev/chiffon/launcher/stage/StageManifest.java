@@ -14,6 +14,7 @@ public record StageManifest(
         String keyId,
         String updatedAt,
         String displayName,
+        String serverAddress,
         String statusUrl,
         String quickPlayAddress,
         String themeColor,

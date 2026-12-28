@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import dev.chiffon.launcher.sidecar.RpcErrorCode;
 import dev.chiffon.launcher.sidecar.RpcException;
 import dev.chiffon.launcher.source.SourceValidators;
+import dev.chiffon.launcher.status.ServerAddressParser;
 import dev.chiffonupdater.core.crypto.Ed25519Verifier;
 import dev.chiffonupdater.core.crypto.HashUtil;
 import dev.chiffonupdater.core.crypto.SignatureVerificationResult;
@@ -180,6 +181,18 @@ public final class StageManifestParser {
         } else if (displayName != null) {
             displayName = displayName.trim();
         }
+        String serverAddress = optionalNullableString(root, "server_address", "stage.json");
+        if (serverAddress != null) {
+            try {
+                serverAddress = ServerAddressParser.parse(serverAddress).normalized();
+            } catch (RpcException e) {
+                throw new RpcException(
+                        RpcErrorCode.STAGE_MANIFEST_INVALID,
+                        "Invalid stage.json server_address: " + e.getMessage(),
+                        e
+                );
+            }
+        }
         String statusUrl = optionalNullableString(root, "status_url", "stage.json");
         if (statusUrl != null && !statusUrl.isBlank()) {
             try {
@@ -249,6 +262,7 @@ public final class StageManifestParser {
                 keyId,
                 updatedAt,
                 displayName,
+                serverAddress,
                 statusUrl,
                 quickPlayAddress,
                 themeColor,
