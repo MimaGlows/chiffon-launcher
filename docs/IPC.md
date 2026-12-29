@@ -1,4 +1,4 @@
-# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3 / M1.4 / M2.1 / M2.3 / M3.1 / M3.2)
+# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3 / M1.4 / M2.1 / M2.3 / M3.1 / M3.2 / M3.3)
 
 Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (**NDJSON**) conforming to **JSON-RPC 2.0**. All logs go strictly to `stderr`.
 
@@ -23,6 +23,8 @@ Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (
 <data_dir>/
 ├── sources.json                  # Subscribed sources registry (schema_version = 1, atomic write)
 ├── config.json                   # Minimal launcher settings (schema_version = 1, java_overrides, atomic write)
+├── accounts.json                 # Rust-managed non-sensitive account metadata (schema_version = 1, zero tokens)
+├── credentials/                  # Windows DPAPI encrypted refresh tokens (msa-<uuid>.dpapi; Rust-managed)
 ├── cache/
 │   ├── hmcl/                     # Default HMCLCore CacheRepository root
 │   └── stages/<stage_id>/        # Cached stage assets (cleaned by source.remove by default)
@@ -110,6 +112,17 @@ Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (
 | `GAME_NOT_RUNNING` | `-32093` | `false` | Target `stage_id` does not have an active running game process |
 | `LAUNCH_PREPARE_FAILED` | `-32094` | `false` | Failed to extract natives or assemble `LaunchSpec` via `HMCLCore` |
 | `LAUNCH_SPAWN_FAILED` | `-32095` | `false` | Rust shell failed to spawn detached game process from `LaunchSpec` |
+| `AUTH_NOT_CONFIGURED` | `-32100` | `false` | Microsoft OAuth `client_id` is not configured (`CHIFFON_MSA_CLIENT_ID` missing or invalid GUID) |
+| `AUTH_NOT_LOGGED_IN` | `-32101` | `false` | Operation requires an authenticated Microsoft account |
+| `AUTH_IN_PROGRESS` | `-32102` | `false` | Another interactive Microsoft sign-in flow is already in progress |
+| `AUTH_CANCELLED` | `-32103` | `false` | Microsoft sign-in flow was cancelled by the user or interrupted |
+| `AUTH_TIMEOUT` | `-32104` | `true` | Loopback callback listener, device code grant, or upstream auth HTTP request timed out |
+| `AUTH_STATE_MISMATCH` | `-32105` | `false` | OAuth callback `state` parameter did not match the generated anti-CSRF value |
+| `AUTH_XSTS_ERROR` | `-32106` | `false` | Xbox Live XSTS rejected authorization (`details.xerr` and `details.xsts_reason`) |
+| `AUTH_NO_MINECRAFT_PROFILE` | `-32107` | `false` | Minecraft Services `/minecraft/profile` returned HTTP 404 (account does not own Java Edition) |
+| `AUTH_TOKEN_REFRESH_FAILED` | `-32108` | `false` | Refresh token rejected or revoked by Microsoft OAuth; interactive re-login required |
+| `AUTH_VAULT_ERROR` | `-32109` | `false` | OS credential vault (Windows DPAPI / macOS Keychain) failed to read, write, or delete secret |
+| `AUTH_PROVIDER_ERROR` | `-32110` | `true` | Upstream Microsoft OAuth / Xbox Live / Minecraft Services returned an unexpected error or malformed response |
 
 ---
 
@@ -1279,3 +1292,138 @@ Emitted whenever `launch.reportState` updates a stage's game lifecycle state (fo
   }
 }
 ```
+
+---
+
+## 10. Stateless Microsoft Authentication & Zero-Disk-Persistence Contract (M3.3)
+
+### 10.1 Security & Persistence Invariants
+
+- **Stateless Java Sidecar (`MsaAuthProviderAdapter` / `AuthService`)**: executes the 5-hop chain using pure `java.net.http.HttpClient` (Microsoft OAuth2 `scope=XboxLive.signin offline_access` → Xbox Live Authenticate → XSTS Authorize → Minecraft Services `login_with_xbox` → `minecraft/profile`) with zero `HMCLCore` auth classes and zero `java.awt`/`javafx` dependencies. **The Java sidecar NEVER writes tokens to disk and NEVER caches tokens in memory.**
+- **Internal Rust → Java Only**: `auth.exchangeCode`, `auth.deviceCode.start`, `auth.deviceCode.poll`, and `auth.refresh` are **strictly excluded** from Rust's `ALLOWED_FRONTEND_RPC_METHODS`. They are dispatched on a dedicated 4-thread daemon pool (`chiffon-auth-worker-*`) so upstream latency never stalls `stdin`.
+- **OS Credential Vault (Rust Shell)**: `refresh_token` is persisted exclusively by Rust via Windows DPAPI (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`, per-user scope, stored in `<data_dir>/credentials/msa-<uuid>.dpapi`) or macOS Keychain (`security-framework`, service `dev.chiffon.launcher.msa`, account `<uuid>`). `<data_dir>/accounts.json` stores only non-sensitive metadata (`uuid`, `username`, `last_login_at`). `mc_access_token` exists only in Rust process memory and is never emitted to the WebView frontend.
+- **Secret Redaction**: `LaunchLogRedactor` redacts `refresh_token`, `access_token`, `code`, `code_verifier`, `device_code`, `RpsTicket`, `identityToken`, `Authorization: Bearer ...`, and `XBL3.0 x=...` to `[REDACTED]` across logs and error messages.
+
+### 10.2 `auth.exchangeCode` (Internal Rust → Java Only)
+
+Exchanges a loopback PKCE authorization `code` + `code_verifier` through all 5 hops and returns canonical dashed 36-char `uuid`, `username`, `mc_access_token`, `mc_expires_in`, `mc_expires_at`, and `refresh_token`.
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-60",
+  "method": "auth.exchangeCode",
+  "params": {
+    "client_id": "00000000-0000-0000-0000-000000000000",
+    "code": "<authorization-code>",
+    "redirect_uri": "http://127.0.0.1:54321/callback",
+    "code_verifier": "<pkce-code-verifier>",
+    "timeout_ms": 15000
+  }
+}
+```
+
+**Response:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-60",
+  "result": {
+    "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+    "username": "Steve",
+    "mc_access_token": "<minecraft-jwt>",
+    "mc_expires_in": 86400,
+    "mc_expires_at": "2026-12-30T10:00:00Z",
+    "refresh_token": "<msa-refresh-token>"
+  }
+}
+```
+
+### 10.3 `auth.deviceCode.start` (Internal Rust → Java Only)
+
+Initiates Microsoft OAuth 2.0 Device Code flow with `scope=XboxLive.signin offline_access`.
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-61",
+  "method": "auth.deviceCode.start",
+  "params": {
+    "client_id": "00000000-0000-0000-0000-000000000000",
+    "timeout_ms": 15000
+  }
+}
+```
+
+**Response:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-61",
+  "result": {
+    "device_code": "<secret-device-code>",
+    "user_code": "ABCD-EFGH",
+    "verification_uri": "https://www.microsoft.com/link",
+    "expires_in": 900,
+    "interval": 5,
+    "message": "To sign in, use a web browser to open the page https://www.microsoft.com/link and enter the code ABCD-EFGH to authenticate."
+  }
+}
+```
+
+### 10.4 `auth.deviceCode.poll` (Internal Rust → Java Only)
+
+Performs a single poll against Microsoft OAuth token endpoint. Rust drives the polling interval loop (`interval`, incrementing by `+5s` on `SLOW_DOWN`) and cancellation.
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-62",
+  "method": "auth.deviceCode.poll",
+  "params": {
+    "client_id": "00000000-0000-0000-0000-000000000000",
+    "device_code": "<secret-device-code>",
+    "timeout_ms": 15000
+  }
+}
+```
+
+**Response:**
+- `status`: `"PENDING"` | `"SLOW_DOWN"` | `"SUCCESS"` | `"EXPIRED"` | `"DECLINED"`.
+- `account`: non-null session object (same shape as `auth.exchangeCode` result) **only** when `status == "SUCCESS"`, else `null`.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-62",
+  "result": {
+    "status": "PENDING",
+    "account": null,
+    "message": null
+  }
+}
+```
+
+### 10.5 `auth.refresh` (Internal Rust → Java Only)
+
+Refreshes an existing `refresh_token` through hops 1–5 and returns a fresh `mc_access_token` plus the rotated `refresh_token` (or the existing one if Microsoft did not rotate it). Returns `AUTH_TOKEN_REFRESH_FAILED` (`-32108`) if Microsoft rejects the refresh token with a 4xx OAuth error.
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-63",
+  "method": "auth.refresh",
+  "params": {
+    "client_id": "00000000-0000-0000-0000-000000000000",
+    "refresh_token": "<msa-refresh-token>",
+    "timeout_ms": 15000
+  }
+}
+```
+
+**Response:**
+Identical schema to `auth.exchangeCode`.
