@@ -1,5 +1,7 @@
+mod game;
 mod sidecar;
 
+use game::{GameProcessManager, GameTerminateResult, RunningGameSummary};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sidecar::{
@@ -149,6 +151,29 @@ async fn sidecar_restart(
 }
 
 #[tauri::command]
+async fn game_launch(
+    params: Value,
+    app: AppHandle,
+    supervisor: State<'_, Arc<SidecarSupervisor>>,
+    games: State<'_, Arc<GameProcessManager>>,
+) -> Result<RunningGameSummary, SidecarError> {
+    games.launch_with_sidecar(&app, &supervisor, params).await
+}
+
+#[tauri::command]
+fn game_terminate(
+    stage_id: String,
+    games: State<'_, Arc<GameProcessManager>>,
+) -> Result<GameTerminateResult, SidecarError> {
+    games.terminate(&stage_id)
+}
+
+#[tauri::command]
+fn game_list_running(games: State<'_, Arc<GameProcessManager>>) -> Vec<RunningGameSummary> {
+    games.list_running()
+}
+
+#[tauri::command]
 async fn app_confirm_close(
     window: WebviewWindow,
     supervisor: State<'_, Arc<SidecarSupervisor>>,
@@ -172,8 +197,18 @@ pub fn run() {
         .plugin(navigation_guard_plugin())
         .setup(|app| {
             let supervisor = SidecarSupervisor::new(app.handle().clone());
+            let sup_for_warn = Arc::clone(&supervisor);
+            let games = GameProcessManager::with_warn_logger(Arc::new(move |msg| {
+                eprintln!("{msg}");
+                sup_for_warn.push_log_line(msg);
+            }));
+            let games_for_sync = Arc::clone(&games);
+            supervisor.set_ready_sync_provider(Arc::new(move || {
+                games_for_sync.sync_running_payload_if_non_empty()
+            }));
             supervisor.start_in_background();
             app.manage(supervisor);
+            app.manage(games);
 
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(windows)]
@@ -203,6 +238,9 @@ pub fn run() {
             sidecar_get_lifecycle,
             sidecar_get_recent_logs,
             sidecar_restart,
+            game_launch,
+            game_terminate,
+            game_list_running,
             app_confirm_close,
         ])
         .build(tauri::generate_context!())
