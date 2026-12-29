@@ -191,6 +191,139 @@ const ERROR_CATALOG: Record<string, ErrorMessageDescriptor> = {
     severity: "warning",
   },
 
+  // M3.1 / M3.2 Runtime, install & game launch
+  RUNTIME_UNSUPPORTED_VERSION: {
+    title: "不支持的 Java 版本要求",
+    guidance: "当前启动器仅支持 Java 21（MC 1.21.x）与 Java 25（MC 26.x）。",
+    severity: "error",
+  },
+  RUNTIME_NOT_FOUND: {
+    title: "未找到指定的 Java 运行时",
+    guidance: "请确认 Java 安装路径是否存在，或清除自定义覆盖以使用托管运行时。",
+    severity: "warning",
+  },
+  RUNTIME_INVALID: {
+    title: "Java 运行时校验失败",
+    guidance: "目标 Java 版本或 CPU 架构与当前系统/游戏要求不匹配。",
+    severity: "warning",
+  },
+  RUNTIME_DOWNLOAD_FAILED: {
+    title: "Java 运行时下载失败",
+    guidance: "无法从官方镜像拉取 Java 运行时，请检查网络后重试。",
+    severity: "warning",
+  },
+  RUNTIME_HASH_MISMATCH: {
+    title: "Java 运行时哈希校验失败",
+    guidance: "下载的 Java 归档与官方 SHA-256 不一致，已自动清理临时文件。",
+    severity: "security",
+  },
+  RUNTIME_EXTRACT_FAILED: {
+    title: "Java 运行时解压失败",
+    guidance: "归档损坏或触发安全路径检查，请重新尝试下载。",
+    severity: "error",
+  },
+  UNSUPPORTED_LOADER: {
+    title: "不支持的模组加载器",
+    guidance: "目前仅支持 Vanilla、Fabric 与 NeoForge。",
+    severity: "error",
+  },
+  INSTALL_FAILED: {
+    title: "Minecraft 游戏核心安装失败",
+    guidance: "无法完成游戏版本或模组加载器安装，请检查网络后重试或查看诊断日志。",
+    severity: "error",
+  },
+  GAME_NOT_INSTALLED: {
+    title: "尚未安装对应的游戏核心",
+    guidance: "需要先安装该整合包所需的 Minecraft 核心与加载器，随后即可启动游戏。",
+    severity: "info",
+  },
+  RUNTIME_NOT_READY: {
+    title: "所需的 Java 运行时未就绪",
+    guidance: "需要先准备对应版本的 Java 运行时环境，随后即可启动游戏。",
+    severity: "info",
+  },
+  GAME_ALREADY_RUNNING: {
+    title: "该舞台的游戏实例正在运行",
+    guidance: "同一服务器舞台不能同时启动多个游戏进程，如需重启请先结束当前进程。",
+    severity: "warning",
+  },
+  GAME_NOT_RUNNING: {
+    title: "未检测到正在运行的游戏进程",
+    guidance: "该舞台的游戏可能已经退出。",
+    severity: "info",
+  },
+  LAUNCH_PREPARE_FAILED: {
+    title: "启动参数准备失败",
+    guidance: "无法解压本地库或生成游戏启动命令，请查看诊断日志了解详情。",
+    severity: "error",
+  },
+  LAUNCH_SPAWN_FAILED: {
+    title: "无法启动游戏进程",
+    guidance: "系统拉起独立 Minecraft 进程失败，请检查 Java 路径、权限与安全软件拦截。",
+    severity: "error",
+  },
+
+  // M3.3 Microsoft Authentication & Credential Vault (-32100 ~ -32110)
+  AUTH_NOT_CONFIGURED: {
+    title: "当前构建未配置微软正版登录",
+    guidance:
+      "未检测到有效的 CHIFFON_MSA_CLIENT_ID。请使用官方发布版，或在本地开发环境中注入 Azure 应用 Client ID 后重启启动器。",
+    severity: "warning",
+  },
+  AUTH_NOT_LOGGED_IN: {
+    title: "请先登录微软正版账号",
+    guidance: "开始游戏前需要完成 Minecraft: Java Edition 正版身份验证。",
+    severity: "info",
+  },
+  AUTH_IN_PROGRESS: {
+    title: "登录流程正在进行中",
+    guidance: "请在已打开的浏览器或设备代码页面完成授权，或先取消当前登录。",
+    severity: "info",
+  },
+  AUTH_CANCELLED: {
+    title: "已取消微软账号登录",
+    guidance: "您主动中止或拒绝了此次授权，可随时重新发起登录。",
+    severity: "info",
+  },
+  AUTH_TIMEOUT: {
+    title: "微软登录授权已超时",
+    guidance: "未在有效时间内完成浏览器回调或设备代码确认，请重新发起登录。",
+    severity: "warning",
+  },
+  AUTH_STATE_MISMATCH: {
+    title: "登录回调安全校验失败",
+    guidance: "回调中的 state 防伪参数不匹配，为保护账号安全已中止此次登录，请重新发起。",
+    severity: "security",
+  },
+  AUTH_XSTS_ERROR: {
+    title: "Xbox Live 账号授权被拒绝",
+    guidance:
+      "微软账号未能通过 Xbox Live XSTS 检查，请确认账号已开通 Xbox 档案并符合地区与年龄策略。",
+    severity: "warning",
+  },
+  AUTH_NO_MINECRAFT_PROFILE: {
+    title: "该微软账号未拥有 Minecraft: Java 版",
+    guidance:
+      "未查找到此账号的 Minecraft: Java Edition 游戏档案。请确认您已购买正版游戏（或订阅 PC Game Pass），并在 minecraft.net 或官方启动器中完成首次角色名创建后再试。",
+    severity: "warning",
+  },
+  AUTH_TOKEN_REFRESH_FAILED: {
+    title: "微软登录凭据已失效",
+    guidance: "托管的刷新令牌已过期或被撤销，请重新登录微软账号。",
+    severity: "warning",
+  },
+  AUTH_VAULT_ERROR: {
+    title: "系统凭据托管读写失败",
+    guidance:
+      "Windows DPAPI 或 macOS Keychain 无法存取加密凭据，请检查系统用户权限或解锁登录钥匙串后重试。",
+    severity: "error",
+  },
+  AUTH_PROVIDER_ERROR: {
+    title: "微软身份验证服务异常",
+    guidance: "Microsoft / Xbox Live / Minecraft 上游服务返回异常响应，请稍后重试或查看诊断日志。",
+    severity: "warning",
+  },
+
   // Rust supervisor & frontend wrapper errors
   SIDECAR_CRASHED: {
     title: "Java 侧车意外退出",
@@ -224,12 +357,58 @@ const ERROR_CATALOG: Record<string, ErrorMessageDescriptor> = {
   },
 };
 
+const XERR_GUIDANCE_ZH: Record<number, { title: string; guidance: string }> = {
+  2148916233: {
+    title: "该微软账号尚未开通 Xbox 档案",
+    guidance:
+      "检测到 XErr 2148916233：此微软账号尚未创建 Xbox 玩家档案。请前往 xbox.com 登录并创建档案后再返回重新登录。",
+  },
+  2148916235: {
+    title: "所在国家/地区暂不支持 Xbox Live",
+    guidance:
+      "检测到 XErr 2148916235：当前微软账号所在区域未开放 Xbox Live 服务，请核对账号区域设置。",
+  },
+  2148916236: {
+    title: "账号需要完成成人年龄验证",
+    guidance:
+      "检测到 XErr 2148916236：请前往 xbox.com 完成成人身份与年龄验证后再重试登录。",
+  },
+  2148916237: {
+    title: "账号需要完成成人年龄验证",
+    guidance:
+      "检测到 XErr 2148916237：请前往 xbox.com 完成成人身份与年龄验证后再重试登录。",
+  },
+  2148916238: {
+    title: "未成年人账号需加入微软家庭组",
+    guidance:
+      "检测到 XErr 2148916238：该账号属于未成年人账号，需由成年人将其添加到微软家庭组（account.microsoft.com/family）并允许 Xbox 联机后方可登录。",
+  },
+};
+
 export function resolveErrorMessage(error: RpcError): ResolvedErrorMessage {
-  const entry = ERROR_CATALOG[error.code] ?? {
+  let entry: ErrorMessageDescriptor = ERROR_CATALOG[error.code] ?? {
     title: `操作失败 (${error.code})`,
     guidance: "请查看诊断日志了解详细错误上下文。",
     severity: "error" as const,
   };
+
+  if (error.code === "AUTH_XSTS_ERROR") {
+    const rawXerr = error.details?.xerr;
+    const xerrNum =
+      typeof rawXerr === "number"
+        ? rawXerr
+        : typeof rawXerr === "string"
+          ? Number(rawXerr)
+          : NaN;
+    if (Number.isFinite(xerrNum) && XERR_GUIDANCE_ZH[xerrNum]) {
+      entry = {
+        ...entry,
+        title: XERR_GUIDANCE_ZH[xerrNum].title,
+        guidance: XERR_GUIDANCE_ZH[xerrNum].guidance,
+      };
+    }
+  }
+
   return {
     ...entry,
     code: error.code,

@@ -2,6 +2,7 @@ import { RotateCw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { AboutModal } from "./components/AboutModal";
 import { AddSourceModal } from "./components/AddSourceModal";
+import { AuthModal } from "./components/AuthModal";
 import { CloseConfirmModal } from "./components/CloseConfirmModal";
 import { DiagnosticsDrawer } from "./components/DiagnosticsDrawer";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -31,6 +32,7 @@ export function App() {
   const selectedPresentation = useStagePresentation(selectedStageId);
 
   const [addSourceOpen, setAddSourceOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
   const [planStageId, setPlanStageId] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<StageSummary | null>(null);
   const [tasksOpen, setTasksOpen] = useState(false);
@@ -78,6 +80,10 @@ export function App() {
         setAddSourceOpen(false);
         return;
       }
+      if (authOpen) {
+        setAuthOpen(false);
+        return;
+      }
       if (aboutOpen) {
         setAboutOpen(false);
         return;
@@ -100,6 +106,7 @@ export function App() {
     removeTarget,
     planStageId,
     addSourceOpen,
+    authOpen,
     clearInspectResult,
     aboutOpen,
     diagnosticsOpen,
@@ -151,8 +158,10 @@ export function App() {
       <TitleBar
         tasksOpen={tasksOpen}
         diagnosticsOpen={diagnosticsOpen}
+        authOpen={authOpen}
         onToggleTasks={handleToggleTasks}
         onToggleDiagnostics={handleToggleDiagnostics}
+        onOpenAuth={() => setAuthOpen(true)}
         onOpenAbout={() => setAboutOpen(true)}
       />
 
@@ -184,6 +193,7 @@ export function App() {
           <StageSidebar onOpenAddSource={() => setAddSourceOpen(true)} />
           <StageView
             onOpenAddSource={() => setAddSourceOpen(true)}
+            onOpenAuth={() => setAuthOpen(true)}
             onOpenPlan={(id) => setPlanStageId(id)}
             onOpenRemove={(stage) => setRemoveTarget(stage)}
             onOpenTasks={() => {
@@ -205,6 +215,11 @@ export function App() {
         <AddSourceModal
           open={addSourceOpen}
           onClose={() => setAddSourceOpen(false)}
+          onOpenDiagnostics={handleOpenDiagnostics}
+        />
+        <AuthModal
+          open={authOpen}
+          onClose={() => setAuthOpen(false)}
           onOpenDiagnostics={handleOpenDiagnostics}
         />
         <PlanModal

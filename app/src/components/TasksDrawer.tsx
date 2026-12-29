@@ -67,7 +67,14 @@ function TaskDrawerItem({ taskId }: { taskId: string }) {
       </div>
 
       <div className="flex items-center justify-between gap-2">
-        <strong className="truncate text-zinc-100">{task.stage_id}</strong>
+        <strong className="truncate text-zinc-100">
+          {task.stage_id ??
+            (task.type === "runtime"
+              ? "Java 运行时"
+              : task.type === "install"
+                ? "游戏核心安装"
+                : task.type)}
+        </strong>
         <span className="font-mono text-[10px] text-zinc-500">
           {task.status === "QUEUED" ? "等待槽位" : `${pct}%`}
         </span>
@@ -140,7 +147,7 @@ export function TasksDrawer({ open, onClose }: TasksDrawerProps) {
               <div className="flex items-center gap-2">
                 <Layers className="h-4 w-4 text-sky-400" />
                 <h2 className="text-xs font-semibold text-zinc-100">
-                  全局同步任务 ({taskIds.length})
+                  全局任务队列 ({taskIds.length})
                 </h2>
               </div>
               <button
