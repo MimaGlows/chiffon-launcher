@@ -1,6 +1,9 @@
+mod auth;
 mod game;
 mod sidecar;
+mod vault;
 
+use auth::{AuthManager, AuthStatus, DeviceCodePrompt};
 use game::{GameProcessManager, GameTerminateResult, RunningGameSummary};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -151,13 +154,55 @@ async fn sidecar_restart(
 }
 
 #[tauri::command]
+fn auth_get_status(auth: State<'_, Arc<AuthManager>>) -> AuthStatus {
+    auth.get_status()
+}
+
+#[tauri::command]
+async fn auth_login_pkce(
+    app: AppHandle,
+    supervisor: State<'_, Arc<SidecarSupervisor>>,
+    auth: State<'_, Arc<AuthManager>>,
+) -> Result<AuthStatus, SidecarError> {
+    auth.login_pkce(&app, &supervisor).await
+}
+
+#[tauri::command]
+async fn auth_login_device_code(
+    app: AppHandle,
+    supervisor: State<'_, Arc<SidecarSupervisor>>,
+    auth: State<'_, Arc<AuthManager>>,
+) -> Result<DeviceCodePrompt, SidecarError> {
+    auth.login_device_code(&app, &supervisor).await
+}
+
+#[tauri::command]
+fn auth_cancel_login(
+    app: AppHandle,
+    auth: State<'_, Arc<AuthManager>>,
+) -> AuthStatus {
+    auth.cancel_login(&app)
+}
+
+#[tauri::command]
+fn auth_logout(
+    app: AppHandle,
+    auth: State<'_, Arc<AuthManager>>,
+) -> Result<AuthStatus, SidecarError> {
+    auth.logout(&app)
+}
+
+#[tauri::command]
 async fn game_launch(
     params: Value,
     app: AppHandle,
     supervisor: State<'_, Arc<SidecarSupervisor>>,
     games: State<'_, Arc<GameProcessManager>>,
+    auth: State<'_, Arc<AuthManager>>,
 ) -> Result<RunningGameSummary, SidecarError> {
-    games.launch_with_sidecar(&app, &supervisor, params).await
+    games
+        .launch_with_sidecar(&app, &supervisor, &auth, params)
+        .await
 }
 
 #[tauri::command]
@@ -197,6 +242,7 @@ pub fn run() {
         .plugin(navigation_guard_plugin())
         .setup(|app| {
             let supervisor = SidecarSupervisor::new(app.handle().clone());
+            let auth = AuthManager::new();
             let sup_for_warn = Arc::clone(&supervisor);
             let games = GameProcessManager::with_warn_logger(Arc::new(move |msg| {
                 eprintln!("{msg}");
@@ -206,9 +252,15 @@ pub fn run() {
             supervisor.set_ready_sync_provider(Arc::new(move || {
                 games_for_sync.sync_running_payload_if_non_empty()
             }));
+            let auth_for_dir = Arc::clone(&auth);
+            let app_for_auth = app.handle().clone();
+            supervisor.set_data_dir_ready_callback(Arc::new(move |data_dir| {
+                auth_for_dir.configure_data_dir(&app_for_auth, data_dir);
+            }));
             supervisor.start_in_background();
             app.manage(supervisor);
             app.manage(games);
+            app.manage(auth);
 
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(windows)]
@@ -238,6 +290,11 @@ pub fn run() {
             sidecar_get_lifecycle,
             sidecar_get_recent_logs,
             sidecar_restart,
+            auth_get_status,
+            auth_login_pkce,
+            auth_login_device_code,
+            auth_cancel_login,
+            auth_logout,
             game_launch,
             game_terminate,
             game_list_running,

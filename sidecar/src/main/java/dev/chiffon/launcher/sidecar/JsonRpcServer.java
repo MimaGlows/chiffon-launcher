@@ -9,10 +9,13 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
+import dev.chiffon.launcher.adapter.AuthProviderAdapter;
 import dev.chiffon.launcher.adapter.GameInstallAdapter;
 import dev.chiffon.launcher.adapter.GameLaunchAdapter;
 import dev.chiffon.launcher.adapter.HmclGameInstallAdapter;
 import dev.chiffon.launcher.adapter.HmclGameLaunchAdapter;
+import dev.chiffon.launcher.adapter.MsaAuthProviderAdapter;
+import dev.chiffon.launcher.auth.AuthService;
 import dev.chiffon.launcher.config.LauncherConfigStore;
 import dev.chiffon.launcher.install.GameInstallService;
 import dev.chiffon.launcher.launch.LaunchLogRedactor;
@@ -71,6 +74,7 @@ public final class JsonRpcServer {
     private static final int STAGE_REFRESH_POOL_SIZE = 4;
     private static final int STATUS_QUERY_POOL_SIZE = 4;
     private static final int RUNTIME_INSPECT_POOL_SIZE = 2;
+    private static final int AUTH_POOL_SIZE = 4;
 
     private final Gson gson = new GsonBuilder()
             .disableHtmlEscaping()
@@ -89,9 +93,11 @@ public final class JsonRpcServer {
     private final RuntimeService runtimeService;
     private final GameInstallService gameInstallService;
     private final LaunchService launchService;
+    private final AuthService authService;
     private final ExecutorService stageRefreshExecutor;
     private final ExecutorService statusQueryExecutor;
     private final ExecutorService runtimeInspectExecutor;
+    private final ExecutorService authExecutor;
     private volatile boolean shuttingDown;
 
     private final Object outputLock = new Object();
@@ -215,9 +221,11 @@ public final class JsonRpcServer {
                 this::emitNotification
         );
         this.syncService.setExternalStageBusyChecker(this.launchService::isStageActive);
+        this.authService = new AuthService(new MsaAuthProviderAdapter());
         this.stageRefreshExecutor = createStageRefreshExecutor();
         this.statusQueryExecutor = createStatusQueryExecutor();
         this.runtimeInspectExecutor = createRuntimeInspectExecutor();
+        this.authExecutor = createAuthExecutor();
     }
 
     public JsonRpcServer(
@@ -341,6 +349,50 @@ public final class JsonRpcServer {
             long maxRuntimeArchiveBytes,
             Path hostJavaHomeOverride
     ) {
+        this(
+                sidecarVersion,
+                dataDir,
+                dataDirMode,
+                cacheDir,
+                outputWriter,
+                notificationSink,
+                progressThrottleMs,
+                commitOperationHookSupplier,
+                preDownloadTestHook,
+                maxConcurrentSyncs,
+                maxQueuedSyncs,
+                runtimePlatform,
+                runtimeInspector,
+                runtimeCatalogProvider,
+                gameInstallAdapter,
+                gameLaunchAdapter,
+                null,
+                maxRuntimeArchiveBytes,
+                hostJavaHomeOverride
+        );
+    }
+
+    public JsonRpcServer(
+            String sidecarVersion,
+            Path dataDir,
+            String dataDirMode,
+            Path cacheDir,
+            Writer outputWriter,
+            Consumer<String> notificationSink,
+            long progressThrottleMs,
+            Supplier<TransactionCommitter.OperationHook> commitOperationHookSupplier,
+            Runnable preDownloadTestHook,
+            int maxConcurrentSyncs,
+            int maxQueuedSyncs,
+            RuntimePlatform runtimePlatform,
+            JavaRuntimeInspector runtimeInspector,
+            RuntimeCatalogProvider runtimeCatalogProvider,
+            GameInstallAdapter gameInstallAdapter,
+            GameLaunchAdapter gameLaunchAdapter,
+            AuthProviderAdapter authProviderAdapter,
+            long maxRuntimeArchiveBytes,
+            Path hostJavaHomeOverride
+    ) {
         this.sidecarVersion = Objects.requireNonNull(sidecarVersion, "sidecarVersion");
         this.dataDir = Objects.requireNonNull(dataDir, "dataDir").toAbsolutePath().normalize();
         this.dataDirMode = Objects.requireNonNull(dataDirMode, "dataDirMode");
@@ -427,6 +479,11 @@ public final class JsonRpcServer {
         );
         this.syncService.setExternalStageBusyChecker(this.launchService::isStageActive);
 
+        AuthProviderAdapter effectiveAuthAdapter = authProviderAdapter != null
+                ? authProviderAdapter
+                : new MsaAuthProviderAdapter();
+        this.authService = new AuthService(effectiveAuthAdapter);
+
         this.sourceService = new SourceService(
                 store,
                 verifier,
@@ -447,6 +504,7 @@ public final class JsonRpcServer {
         this.stageRefreshExecutor = createStageRefreshExecutor();
         this.statusQueryExecutor = createStatusQueryExecutor();
         this.runtimeInspectExecutor = createRuntimeInspectExecutor();
+        this.authExecutor = createAuthExecutor();
     }
 
     private static ExecutorService createStageRefreshExecutor() {
@@ -476,6 +534,15 @@ public final class JsonRpcServer {
         });
     }
 
+    private static ExecutorService createAuthExecutor() {
+        AtomicInteger counter = new AtomicInteger(0);
+        return Executors.newFixedThreadPool(AUTH_POOL_SIZE, r -> {
+            Thread t = new Thread(r, "chiffon-auth-worker-" + counter.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
     public SyncService syncService() {
         return syncService;
     }
@@ -498,6 +565,10 @@ public final class JsonRpcServer {
 
     public LaunchService launchService() {
         return launchService;
+    }
+
+    public AuthService authService() {
+        return authService;
     }
 
     public SharedResourceCoordinator sharedResourceCoordinator() {
@@ -635,6 +706,50 @@ public final class JsonRpcServer {
             );
             return false;
         }
+        if ("auth.exchangeCode".equals(method)) {
+            dispatchAsyncMethod(
+                    authExecutor,
+                    method,
+                    id,
+                    isNotification,
+                    request.get("params"),
+                    this::handleAuthExchangeCode
+            );
+            return false;
+        }
+        if ("auth.deviceCode.start".equals(method)) {
+            dispatchAsyncMethod(
+                    authExecutor,
+                    method,
+                    id,
+                    isNotification,
+                    request.get("params"),
+                    this::handleAuthDeviceCodeStart
+            );
+            return false;
+        }
+        if ("auth.deviceCode.poll".equals(method)) {
+            dispatchAsyncMethod(
+                    authExecutor,
+                    method,
+                    id,
+                    isNotification,
+                    request.get("params"),
+                    this::handleAuthDeviceCodePoll
+            );
+            return false;
+        }
+        if ("auth.refresh".equals(method)) {
+            dispatchAsyncMethod(
+                    authExecutor,
+                    method,
+                    id,
+                    isNotification,
+                    request.get("params"),
+                    this::handleAuthRefresh
+            );
+            return false;
+        }
 
         DispatchOutcome outcome = handleLine(line);
         if (outcome.responseJson() != null) {
@@ -673,13 +788,19 @@ public final class JsonRpcServer {
                     JsonObject result = handler.apply(params);
                     responseJson = isNotification ? null : resultJson(id, result);
                 } catch (RpcException e) {
-                    responseJson = isNotification ? null : errorJson(id, e.errorCode(), e.getMessage(), e.details());
+                    responseJson = isNotification ? null : errorJson(
+                            id,
+                            e.errorCode(),
+                            LaunchLogRedactor.redactText(e.getMessage()),
+                            e.details()
+                    );
                 } catch (Throwable t) {
-                    System.err.println("[chiffon-sidecar] Unhandled error in method " + method + ": " + t);
+                    String sanitized = LaunchLogRedactor.redactThrowableMessage(t);
+                    System.err.println("[chiffon-sidecar] Unhandled error in method " + method + ": " + t.getClass().getName() + ": " + sanitized);
                     responseJson = isNotification ? null : errorJson(
                             id,
                             RpcErrorCode.INTERNAL_ERROR,
-                            "Internal error: " + t.getMessage(),
+                            "Internal error: " + sanitized,
                             null
                     );
                 }
@@ -704,10 +825,12 @@ public final class JsonRpcServer {
         stageRefreshExecutor.shutdown();
         statusQueryExecutor.shutdownNow();
         runtimeInspectExecutor.shutdownNow();
+        authExecutor.shutdownNow();
         syncService.initiateShutdown();
         runtimeService.initiateShutdown();
         gameInstallService.initiateShutdown();
         launchService.initiateShutdown();
+        authService.initiateShutdown();
         sharedResourceCoordinator.cancelAll();
     }
 
@@ -846,16 +969,28 @@ public final class JsonRpcServer {
                 case "launch.syncRunning" -> new DispatchOutcome(
                         isNotification ? null : resultJson(id, handleLaunchSyncRunning(params)),
                         false);
+                case "auth.exchangeCode" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleAuthExchangeCode(params)),
+                        false);
+                case "auth.deviceCode.start" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleAuthDeviceCodeStart(params)),
+                        false);
+                case "auth.deviceCode.poll" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleAuthDeviceCodePoll(params)),
+                        false);
+                case "auth.refresh" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleAuthRefresh(params)),
+                        false);
                 default -> new DispatchOutcome(
                         isNotification ? null : errorJson(id, RpcErrorCode.METHOD_NOT_FOUND, "Method not found: " + method, null),
                         false);
             };
         } catch (RpcException e) {
             return new DispatchOutcome(
-                    isNotification ? null : errorJson(id, e.errorCode(), LaunchLogRedactor.redactText(e.getMessage(), null), e.details()),
+                    isNotification ? null : errorJson(id, e.errorCode(), LaunchLogRedactor.redactText(e.getMessage()), e.details()),
                     false);
         } catch (Throwable t) {
-            String sanitized = LaunchLogRedactor.redactThrowableMessage(t, null);
+            String sanitized = LaunchLogRedactor.redactThrowableMessage(t);
             System.err.println("[chiffon-sidecar] Unhandled error in method " + method + ": " + t.getClass().getName() + ": " + sanitized);
             return new DispatchOutcome(
                     isNotification ? null : errorJson(id, RpcErrorCode.INTERNAL_ERROR, "Internal error: " + sanitized, null),
@@ -1203,6 +1338,53 @@ public final class JsonRpcServer {
             ));
         }
         return launchService.syncRunning(entries);
+    }
+
+    private JsonObject handleAuthExchangeCode(JsonObject params) {
+        if (shuttingDown) {
+            throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
+        }
+        String clientId = requireStringParam(params, "client_id");
+        String code = requireStringParam(params, "code");
+        String redirectUri = requireStringParam(params, "redirect_uri");
+        String codeVerifier = requireStringParam(params, "code_verifier");
+        int timeoutMs = optionalIntParam(params, "timeout_ms", AuthService.DEFAULT_TIMEOUT_MS);
+        return authService.exchangeCode(new AuthService.ExchangeCodeRequest(
+                clientId,
+                code,
+                redirectUri,
+                codeVerifier,
+                timeoutMs
+        ));
+    }
+
+    private JsonObject handleAuthDeviceCodeStart(JsonObject params) {
+        if (shuttingDown) {
+            throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
+        }
+        String clientId = requireStringParam(params, "client_id");
+        int timeoutMs = optionalIntParam(params, "timeout_ms", AuthService.DEFAULT_TIMEOUT_MS);
+        return authService.deviceCodeStart(new AuthService.DeviceCodeStartRequest(clientId, timeoutMs));
+    }
+
+    private JsonObject handleAuthDeviceCodePoll(JsonObject params) {
+        if (shuttingDown) {
+            throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
+        }
+        String clientId = requireStringParam(params, "client_id");
+        String deviceCode = requireStringParam(params, "device_code");
+        int timeoutMs = optionalIntParam(params, "timeout_ms", AuthService.DEFAULT_TIMEOUT_MS);
+        return authService.deviceCodePoll(new AuthService.DeviceCodePollRequest(clientId, deviceCode, timeoutMs));
+    }
+
+    private JsonObject handleAuthRefresh(JsonObject params) {
+        if (shuttingDown) {
+            throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
+        }
+        String clientId = requireStringParam(params, "client_id");
+        String refreshToken = requireStringParam(params, "refresh_token");
+        int timeoutMs = optionalIntParam(params, "timeout_ms", AuthService.DEFAULT_TIMEOUT_MS);
+        return authService.refresh(new AuthService.RefreshRequest(clientId, refreshToken, timeoutMs));
     }
 
     private JsonArray toStagesJsonArray(List<SourceRecord> stages) {

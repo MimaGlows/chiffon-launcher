@@ -50,7 +50,13 @@ export interface SystemInfoResponse {
   per_task_download_concurrency: number;
 }
 
-export type StageState = "IDLE" | "SYNCING" | "ERROR" | string;
+export type StageState =
+  | "IDLE"
+  | "SYNCING"
+  | "LAUNCHING"
+  | "RUNNING"
+  | "ERROR"
+  | string;
 
 export interface StageSummary {
   stage_id: string;
@@ -183,6 +189,7 @@ export type TaskStatus = "QUEUED" | "RUNNING" | "CANCELLING" | string;
 export type TaskPhase =
   | "QUEUED"
   | "PREPARING"
+  | "WAITING_SHARED_RESOURCE"
   | "DOWNLOADING"
   | "VERIFYING"
   | "COMMITTING"
@@ -191,7 +198,7 @@ export type TaskPhase =
 export interface TaskSummary {
   task_id: string;
   type: string;
-  stage_id: string;
+  stage_id: string | null;
   status: TaskStatus;
   phase: TaskPhase;
   cancellable: boolean;
@@ -210,12 +217,91 @@ export interface TaskSummary {
 
 export type ActiveTask = TaskSummary;
 
+export interface RunningGameSummary {
+  stage_id: string;
+  version_id: string;
+  pid: number;
+  state: string;
+  started_at: string;
+  log_file: string;
+}
+
+export interface GameStateChangedEvent {
+  stage_id: string;
+  version_id: string | null;
+  state: "LAUNCHING" | "RUNNING" | "EXITED" | "FAILED" | string;
+  pid: number | null;
+  exit_code: number | null;
+  crashed: boolean;
+  log_file: string | null;
+  timestamp: string;
+}
+
+export interface GameTerminateResult {
+  stage_id: string;
+  pid: number;
+  terminated: boolean;
+}
+
+export interface AccountSummary {
+  uuid: string;
+  username: string;
+  last_login_at: string;
+}
+
+export interface DeviceCodePrompt {
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  message: string | null;
+}
+
+export interface AuthStatus {
+  configured: boolean;
+  logged_in: boolean;
+  login_in_progress: boolean;
+  login_mode: "pkce" | "device_code" | string | null;
+  active_account: AccountSummary | null;
+  device_code_prompt: DeviceCodePrompt | null;
+  last_error: RpcError | null;
+}
+
+export interface RuntimeEnsureResponse {
+  already_ready: boolean;
+  task_id?: string | null;
+  type?: string;
+  stage_id?: string | null;
+  major?: number;
+  shared_key?: string;
+  status?: TaskStatus;
+  phase?: TaskPhase;
+  cancellable?: boolean;
+  started_at?: string | null;
+}
+
+export interface InstallEnsureResponse {
+  already_installed: boolean;
+  task_id?: string | null;
+  type?: string;
+  stage_id?: string | null;
+  version_id?: string;
+  mc_version?: string;
+  loader?: string;
+  loader_version?: string | null;
+  shared_key?: string;
+  status?: TaskStatus;
+  phase?: TaskPhase;
+  cancellable?: boolean;
+  started_at?: string | null;
+}
+
 export interface SystemStateResponse {
   schema_version: number;
   data_dir: string;
   data_dir_mode: string;
   stages: StageSummary[];
   active_tasks: TaskSummary[];
+  running_games?: RunningGameSummary[];
 }
 
 export interface SourceInspectResult {
@@ -304,7 +390,7 @@ export interface SyncCancelResponse {
 
 export interface ProgressEventPayload {
   task_id: string;
-  stage_id: string;
+  stage_id: string | null;
   sequence: number;
   status: TaskStatus;
   phase: TaskPhase;
@@ -320,7 +406,7 @@ export interface ProgressEventPayload {
 
 export interface TaskFinishedEventPayload {
   task_id: string;
-  stage_id: string;
+  stage_id: string | null;
   type: string;
   status: "COMPLETED" | "CANCELLED" | "FAILED" | string;
   stage_state: StageState;

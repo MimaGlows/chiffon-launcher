@@ -2,14 +2,24 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import {
+  authCancelLogin,
+  authGetStatus,
+  authLoginDeviceCode,
+  authLoginPkce,
+  authLogout,
   confirmAppClose,
+  gameLaunch,
+  gameListRunning,
+  gameTerminate,
   getPlatformInfo,
   getSidecarLifecycle,
   getSidecarRecentLogs,
   normalizeRpcError,
   restartSidecarProcess,
   rpcApplySync,
-  rpcCancelSync,
+  rpcCancelTask,
+  rpcEnsureInstall,
+  rpcEnsureJava,
   rpcGetState,
   rpcInspectSource,
   rpcPing,
@@ -24,7 +34,10 @@ import {
 } from "../lib/tauriApi";
 import type {
   ActiveTask,
+  AuthStatus,
   CloseRequestedPayload,
+  DeviceCodePrompt,
+  GameStateChangedEvent,
   LifecycleSnapshot,
   LifecycleState,
   LogEntry,
@@ -32,6 +45,7 @@ import type {
   PlatformInfo,
   ProgressEventPayload,
   RpcError,
+  RunningGameSummary,
   ServerStatusResult,
   SourceInspectResult,
   StagePresentation,
@@ -50,7 +64,10 @@ import type {
 
 export type {
   ActiveTask,
+  AuthStatus,
   CloseRequestedPayload,
+  DeviceCodePrompt,
+  GameStateChangedEvent,
   LifecycleSnapshot,
   LifecycleState,
   LogEntry,
@@ -58,6 +75,7 @@ export type {
   PlatformInfo,
   ProgressEventPayload,
   RpcError,
+  RunningGameSummary,
   ServerStatusResult,
   SourceInspectResult,
   StagePresentation,
@@ -83,6 +101,42 @@ let nextLogId = 1;
 // and late responses after `source.remove` (even if the same stage_id is later re-added).
 const stageRefreshSeq: Record<string, number> = {};
 const serverStatusSeq: Record<string, number> = {};
+
+// Resolvers for awaiting background `runtime.ensureJava` / `install.ensure` task completion during launch.
+const taskFinishWaiters = new Map<
+  string,
+  Array<(payload: TaskFinishedEventPayload) => void>
+>();
+const recentFinishedTasks = new Map<string, TaskFinishedEventPayload>();
+
+function notifyTaskFinishedWaiters(payload: TaskFinishedEventPayload): void {
+  if (recentFinishedTasks.size >= 64) {
+    const oldestKey = recentFinishedTasks.keys().next().value;
+    if (oldestKey) recentFinishedTasks.delete(oldestKey);
+  }
+  recentFinishedTasks.set(payload.task_id, payload);
+  const waiters = taskFinishWaiters.get(payload.task_id);
+  if (waiters) {
+    taskFinishWaiters.delete(payload.task_id);
+    for (const resolve of waiters) {
+      resolve(payload);
+    }
+  }
+}
+
+function waitForTaskCompletion(
+  taskId: string,
+): Promise<TaskFinishedEventPayload> {
+  const already = recentFinishedTasks.get(taskId);
+  if (already) {
+    return Promise.resolve(already);
+  }
+  return new Promise<TaskFinishedEventPayload>((resolve) => {
+    const list = taskFinishWaiters.get(taskId) ?? [];
+    list.push(resolve);
+    taskFinishWaiters.set(taskId, list);
+  });
+}
 
 function nextRefreshGen(stageId: string): number {
   const next = (stageRefreshSeq[stageId] ?? 0) + 1;
@@ -133,6 +187,10 @@ interface SidecarStoreState {
   stages: StageSummary[];
   selectedStageId: string | null;
   activeTasks: TaskSummary[];
+  runningGames: Record<string, RunningGameSummary>;
+  launchingStages: Record<string, boolean>;
+  launchErrorsByStage: Record<string, RpcError | null>;
+  authStatus: AuthStatus | null;
   stagePresentations: Record<string, StageRefreshResult>;
   stageErrors: Record<string, RpcError | null>;
   stageRefreshing: Record<string, boolean>;
@@ -201,6 +259,19 @@ interface SidecarStoreState {
     stageId: string,
     deleteInstanceFiles: boolean,
   ) => Promise<boolean>;
+  fetchAuthStatus: () => Promise<AuthStatus | null>;
+  loginPkce: () => Promise<boolean>;
+  loginDeviceCode: () => Promise<DeviceCodePrompt | null>;
+  cancelLogin: () => Promise<void>;
+  logoutAuth: () => Promise<boolean>;
+  launchStage: (
+    stageId: string,
+    options?: {
+      onRequireLogin?: () => void;
+      onOpenTasks?: () => void;
+    },
+  ) => Promise<boolean>;
+  terminateGame: (stageId: string) => Promise<boolean>;
   confirmClose: () => Promise<void>;
 }
 
@@ -229,6 +300,10 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
     stages: [],
     selectedStageId: null,
     activeTasks: [],
+    runningGames: {},
+    launchingStages: {},
+    launchErrorsByStage: {},
+    authStatus: null,
     stagePresentations: {},
     stageErrors: {},
     stageRefreshing: {},
@@ -373,9 +448,13 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
             }
 
             const sorted = sortTasks(nextTasks);
-            const nextStages = s.stages.map((st) =>
-              st.stage_id === p.stage_id ? { ...st, state: "SYNCING" } : st,
-            );
+            const nextStages = p.stage_id
+              ? s.stages.map((st) =>
+                  st.stage_id === p.stage_id && st.state !== "RUNNING"
+                    ? { ...st, state: "SYNCING" }
+                    : st,
+                )
+              : s.stages;
             return { activeTasks: sorted, stages: nextStages };
           });
         }),
@@ -386,23 +465,26 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
           "sidecar:task-finished",
           (event) => {
             const p = event.payload;
+            notifyTaskFinishedWaiters(p);
             set((s) => ({
               activeTasks: s.activeTasks.filter(
                 (t) => t.task_id !== p.task_id,
               ),
-              stages: s.stages.map((st) =>
-                st.stage_id === p.stage_id
-                  ? {
-                      ...st,
-                      state: p.stage_state,
-                      last_error: p.error ?? null,
-                    }
-                  : st,
-              ),
+              stages: p.stage_id
+                ? s.stages.map((st) =>
+                    st.stage_id === p.stage_id
+                      ? {
+                          ...st,
+                          state: p.stage_state,
+                          last_error: p.error ?? null,
+                        }
+                      : st,
+                  )
+                : s.stages,
             }));
             get().pushLog(
               p.status === "FAILED" ? "error" : "event",
-              `taskFinished [${p.stage_id}] ${p.status} (${p.duration_ms}ms)`,
+              `taskFinished [${p.stage_id ?? p.type}] ${p.status} (${p.duration_ms}ms)`,
               p.error
                 ? `[${p.error.code}] ${p.error.message}`
                 : p.result
@@ -412,7 +494,7 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
 
             void (async () => {
               await get().refreshState();
-              if (p.status === "COMPLETED") {
+              if (p.status === "COMPLETED" && p.stage_id) {
                 const selected = get().selectedStageId;
                 if (selected) {
                   await get().refreshStage(selected, "cache_only");
@@ -429,6 +511,66 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
       );
 
       unlisteners.push(
+        await listen<AuthStatus>("auth:state-changed", (event) => {
+          const next = event.payload;
+          set({ authStatus: next });
+          get().pushLog(
+            next.last_error ? "error" : "event",
+            `auth:state-changed -> ${next.logged_in ? (next.active_account?.username ?? "logged_in") : next.login_in_progress ? `login(${next.login_mode ?? "active"})` : "signed_out"}`,
+            next.last_error
+              ? `[${next.last_error.code}] ${next.last_error.message}`
+              : undefined,
+          );
+        }),
+      );
+
+      unlisteners.push(
+        await listen<GameStateChangedEvent>(
+          "sidecar:game-state-changed",
+          (event) => {
+            const p = event.payload;
+            set((s) => {
+              const nextRunning = { ...s.runningGames };
+              if (p.state === "RUNNING" || p.state === "LAUNCHING") {
+                nextRunning[p.stage_id] = {
+                  stage_id: p.stage_id,
+                  version_id: p.version_id ?? "",
+                  pid: p.pid ?? 0,
+                  state: p.state,
+                  started_at:
+                    nextRunning[p.stage_id]?.started_at ?? p.timestamp,
+                  log_file: p.log_file ?? "",
+                };
+              } else {
+                delete nextRunning[p.stage_id];
+              }
+
+              const nextStages = s.stages.map((st) => {
+                if (st.stage_id !== p.stage_id) return st;
+                if (p.state === "LAUNCHING" || p.state === "RUNNING") {
+                  return { ...st, state: p.state };
+                }
+                return { ...st, state: "IDLE" };
+              });
+
+              return {
+                runningGames: nextRunning,
+                stages: nextStages,
+              };
+            });
+
+            get().pushLog(
+              p.crashed ? "error" : "event",
+              `gameStateChanged [${p.stage_id}] -> ${p.state}${p.pid ? ` (pid=${p.pid})` : ""}`,
+              p.exit_code != null
+                ? `exit_code=${p.exit_code}, crashed=${p.crashed}`
+                : undefined,
+            );
+          },
+        ),
+      );
+
+      unlisteners.push(
         await listen<CloseRequestedPayload>("app:close-requested", (event) => {
           const count = event.payload?.active_task_count ?? 0;
           set({ closePrompt: { activeTaskCount: count } });
@@ -438,6 +580,19 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
           );
         }),
       );
+
+      void get().fetchAuthStatus();
+      void gameListRunning()
+        .then((list) => {
+          const map: Record<string, RunningGameSummary> = {};
+          for (const g of list) {
+            map[g.stage_id] = g;
+          }
+          set({ runningGames: map });
+        })
+        .catch(() => {
+          // Ignore outside Tauri runtime
+        });
 
       try {
         const snap = await getSidecarLifecycle();
@@ -478,10 +633,26 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
 
         set((s) => {
           const validIds = new Set(res.stages.map((st) => st.stage_id));
+          const nextRunning: Record<string, RunningGameSummary> = {};
+          if (Array.isArray(res.running_games)) {
+            for (const g of res.running_games) {
+              if (validIds.has(g.stage_id)) {
+                nextRunning[g.stage_id] = g;
+              }
+            }
+          } else {
+            for (const [id, g] of Object.entries(s.runningGames)) {
+              if (validIds.has(id)) {
+                nextRunning[id] = g;
+              }
+            }
+          }
           return {
             hasHydratedState: true,
             stages: res.stages,
             selectedStageId: nextSelected,
+            runningGames: nextRunning,
+            launchErrorsByStage: pruneRecord(s.launchErrorsByStage, validIds),
             stagePresentations: pruneRecord(s.stagePresentations, validIds),
             stageErrors: pruneRecord(s.stageErrors, validIds),
             stageRefreshing: pruneRecord(s.stageRefreshing, validIds),
@@ -952,15 +1123,15 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
       if (get().pendingActions[actionKey]) return;
       setPending(actionKey, true);
       try {
-        const res = await rpcCancelSync(taskId);
+        const res = await rpcCancelTask(taskId);
         get().pushLog(
           res.accepted ? "info" : "error",
-          `sync.cancel [${taskId}] accepted=${res.accepted} phase=${res.phase}`,
+          `task.cancel [${taskId}] accepted=${res.accepted} phase=${res.phase}`,
           res.reason ?? res.status,
         );
         await get().refreshState();
       } catch (err) {
-        logError(`sync.cancel(${taskId})`, err);
+        logError(`task.cancel(${taskId})`, err);
       } finally {
         setPending(actionKey, false);
       }
@@ -1034,6 +1205,230 @@ export const useSidecarStore = create<SidecarStoreState>((set, get) => {
         return true;
       } catch (err) {
         logError(`source.remove(${stageId})`, err);
+        return false;
+      } finally {
+        setPending(actionKey, false);
+      }
+    },
+
+    fetchAuthStatus: async () => {
+      try {
+        const status = await authGetStatus();
+        set({ authStatus: status });
+        return status;
+      } catch (err) {
+        logError("auth_get_status", err);
+        return null;
+      }
+    },
+
+    loginPkce: async () => {
+      if (get().pendingActions["auth:pkce"]) return false;
+      setPending("auth:pkce", true);
+      try {
+        const status = await authLoginPkce();
+        set({ authStatus: status });
+        get().pushLog(
+          "info",
+          `auth_login_pkce -> ${status.active_account?.username ?? "OK"}`,
+        );
+        return status.logged_in;
+      } catch (err) {
+        logError("auth_login_pkce", err);
+        await get().fetchAuthStatus();
+        return false;
+      } finally {
+        setPending("auth:pkce", false);
+      }
+    },
+
+    loginDeviceCode: async () => {
+      if (get().pendingActions["auth:device"]) return null;
+      setPending("auth:device", true);
+      try {
+        const prompt = await authLoginDeviceCode();
+        await get().fetchAuthStatus();
+        get().pushLog(
+          "info",
+          `auth_login_device_code -> code=${prompt.user_code}`,
+          prompt.verification_uri,
+        );
+        return prompt;
+      } catch (err) {
+        logError("auth_login_device_code", err);
+        await get().fetchAuthStatus();
+        return null;
+      } finally {
+        setPending("auth:device", false);
+      }
+    },
+
+    cancelLogin: async () => {
+      try {
+        const status = await authCancelLogin();
+        set({ authStatus: status });
+        get().pushLog("info", "auth_cancel_login -> cancelled");
+      } catch (err) {
+        logError("auth_cancel_login", err);
+      }
+    },
+
+    logoutAuth: async () => {
+      if (get().pendingActions["auth:logout"]) return false;
+      setPending("auth:logout", true);
+      try {
+        const status = await authLogout();
+        set({ authStatus: status });
+        get().pushLog("info", "auth_logout -> signed out");
+        return true;
+      } catch (err) {
+        logError("auth_logout", err);
+        return false;
+      } finally {
+        setPending("auth:logout", false);
+      }
+    },
+
+    launchStage: async (stageId, options) => {
+      if (get().launchingStages[stageId]) return false;
+
+      const currentAuth = get().authStatus ?? (await get().fetchAuthStatus());
+      if (!currentAuth?.logged_in) {
+        options?.onRequireLogin?.();
+        return false;
+      }
+
+      set((s) => ({
+        launchingStages: { ...s.launchingStages, [stageId]: true },
+        launchErrorsByStage: { ...s.launchErrorsByStage, [stageId]: null },
+      }));
+
+      try {
+        // Up to 3 attempts: ensures Java runtime and game installation sequentially if needed, then launches.
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const summary = await gameLaunch({
+              stage_id: stageId,
+              join_server: true,
+            });
+            set((s) => ({
+              runningGames: { ...s.runningGames, [stageId]: summary },
+              launchErrorsByStage: {
+                ...s.launchErrorsByStage,
+                [stageId]: null,
+              },
+              stages: s.stages.map((st) =>
+                st.stage_id === stageId ? { ...st, state: "RUNNING" } : st,
+              ),
+            }));
+            get().pushLog(
+              "info",
+              `game_launch [${stageId}] -> RUNNING (pid=${summary.pid})`,
+              summary.version_id,
+            );
+            return true;
+          } catch (err) {
+            const norm = normalizeRpcError(err);
+
+            if (norm.code === "RUNTIME_NOT_READY") {
+              get().pushLog(
+                "info",
+                `launch [${stageId}] 需要准备 Java 运行时，触发 runtime.ensureJava`,
+              );
+              const ensured = await rpcEnsureJava({ stage_id: stageId });
+              if (!ensured.already_ready && ensured.task_id) {
+                options?.onOpenTasks?.();
+                await get().refreshState();
+                const done = await waitForTaskCompletion(ensured.task_id);
+                if (done.status !== "COMPLETED") {
+                  if (done.error) {
+                    set((s) => ({
+                      launchErrorsByStage: {
+                        ...s.launchErrorsByStage,
+                        [stageId]: done.error,
+                      },
+                    }));
+                  }
+                  return false;
+                }
+              }
+              continue;
+            }
+
+            if (norm.code === "GAME_NOT_INSTALLED") {
+              get().pushLog(
+                "info",
+                `launch [${stageId}] 需要安装游戏核心，触发 install.ensure`,
+              );
+              const ensured = await rpcEnsureInstall({ stage_id: stageId });
+              if (!ensured.already_installed && ensured.task_id) {
+                options?.onOpenTasks?.();
+                await get().refreshState();
+                const done = await waitForTaskCompletion(ensured.task_id);
+                if (done.status !== "COMPLETED") {
+                  if (done.error) {
+                    set((s) => ({
+                      launchErrorsByStage: {
+                        ...s.launchErrorsByStage,
+                        [stageId]: done.error,
+                      },
+                    }));
+                  }
+                  return false;
+                }
+              }
+              continue;
+            }
+
+            logError(`game_launch(${stageId})`, norm);
+            set((s) => ({
+              launchErrorsByStage: {
+                ...s.launchErrorsByStage,
+                [stageId]: norm,
+              },
+            }));
+
+            if (
+              norm.code === "AUTH_NOT_LOGGED_IN" ||
+              norm.code === "AUTH_TOKEN_REFRESH_FAILED" ||
+              norm.code === "AUTH_NOT_CONFIGURED"
+            ) {
+              await get().fetchAuthStatus();
+              options?.onRequireLogin?.();
+            }
+            return false;
+          }
+        }
+        return false;
+      } catch (err) {
+        const norm = logError(`launchStage(${stageId})`, err);
+        set((s) => ({
+          launchErrorsByStage: { ...s.launchErrorsByStage, [stageId]: norm },
+        }));
+        return false;
+      } finally {
+        set((s) => ({
+          launchingStages: { ...s.launchingStages, [stageId]: false },
+        }));
+      }
+    },
+
+    terminateGame: async (stageId) => {
+      const actionKey = `terminate:${stageId}`;
+      if (get().pendingActions[actionKey]) return false;
+      setPending(actionKey, true);
+      try {
+        const res = await gameTerminate(stageId);
+        get().pushLog(
+          "info",
+          `game_terminate [${stageId}] pid=${res.pid} terminated=${res.terminated}`,
+        );
+        return res.terminated;
+      } catch (err) {
+        const norm = logError(`game_terminate(${stageId})`, err);
+        set((s) => ({
+          launchErrorsByStage: { ...s.launchErrorsByStage, [stageId]: norm },
+        }));
         return false;
       } finally {
         setPending(actionKey, false);

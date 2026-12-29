@@ -6,18 +6,30 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Utility for redacting sensitive Minecraft/Microsoft {@code access_token} values from
+ * Utility for redacting sensitive Minecraft/Microsoft authentication secrets from
  * command-line argument lists, log messages, and exception messages.
+ *
+ * <p>Covers {@code --accessToken}, {@code access_token}, {@code refresh_token}, {@code code},
+ * {@code code_verifier}, {@code device_code}, {@code RpsTicket}, {@code identityToken},
+ * {@code Authorization: Bearer ...}, and {@code XBL3.0 x=...} tokens.
  */
 public final class LaunchLogRedactor {
     public static final String REDACTED = "[REDACTED]";
 
     private static final Pattern ACCESS_TOKEN_FLAG_PATTERN =
-            Pattern.compile("(--accessToken(?:=|\\s+))([^\\s\"']+)");
-    private static final Pattern JSON_ACCESS_TOKEN_PATTERN =
-            Pattern.compile("(\"access_token\"\\s*:\\s*\")([^\"]*)(\")");
-    private static final Pattern KV_ACCESS_TOKEN_PATTERN =
-            Pattern.compile("(\\baccess_token=)([^\\s,;\"'}\\]\\)]+)");
+            Pattern.compile("(--accessToken(?:=|\\s+)|--access-token(?:=|\\s+))([^\\s\"']+)");
+    private static final Pattern JSON_SECRET_FIELD_PATTERN =
+            Pattern.compile(
+                    "(\"(?:access_token|refresh_token|code|code_verifier|device_code|RpsTicket|identityToken)\"\\s*:\\s*\")([^\"]*)(\")"
+            );
+    private static final Pattern KV_SECRET_PATTERN =
+            Pattern.compile(
+                    "(\\b(?:access_token|refresh_token|code|code_verifier|device_code|RpsTicket|identityToken)=)([^&\\s,;\"'}\\]\\)]+)"
+            );
+    private static final Pattern BEARER_AUTH_PATTERN =
+            Pattern.compile("(?i)(\\bAuthorization\\s*:\\s*Bearer\\s+)([^\\s,;\"'}\\]\\)]+)");
+    private static final Pattern XBL3_TOKEN_PATTERN =
+            Pattern.compile("(XBL3\\.0\\s+x=)([^\\s,;\"'}\\]\\)]+)");
 
     private LaunchLogRedactor() {
     }
@@ -58,30 +70,40 @@ public final class LaunchLogRedactor {
     }
 
     /**
-     * Redacts {@code --accessToken} values, JSON {@code "access_token"} fields, key-value
-     * {@code access_token=} tokens, and any literal occurrence of {@code knownAccessToken}.
+     * Redacts sensitive authentication fields, bearer headers, flags, and any literal occurrences
+     * of {@code knownSecrets}.
      */
-    public static String redactText(String text, String knownAccessToken) {
+    public static String redactText(String text, String... knownSecrets) {
         if (text == null || text.isEmpty()) {
             return text;
         }
         String result = text;
-        if (knownAccessToken != null && !knownAccessToken.isBlank()) {
-            result = result.replace(knownAccessToken, REDACTED);
+        if (knownSecrets != null) {
+            for (String secret : knownSecrets) {
+                if (secret != null && !secret.isBlank()) {
+                    result = result.replace(secret, REDACTED);
+                }
+            }
         }
+        String quotedRedacted = Matcher.quoteReplacement(REDACTED);
         result = ACCESS_TOKEN_FLAG_PATTERN.matcher(result)
-                .replaceAll("$1" + Matcher.quoteReplacement(REDACTED));
-        result = JSON_ACCESS_TOKEN_PATTERN.matcher(result)
-                .replaceAll("$1" + Matcher.quoteReplacement(REDACTED) + "$3");
-        result = KV_ACCESS_TOKEN_PATTERN.matcher(result)
-                .replaceAll("$1" + Matcher.quoteReplacement(REDACTED));
+                .replaceAll("$1" + quotedRedacted);
+        result = JSON_SECRET_FIELD_PATTERN.matcher(result)
+                .replaceAll("$1" + quotedRedacted + "$3");
+        result = KV_SECRET_PATTERN.matcher(result)
+                .replaceAll("$1" + quotedRedacted);
+        result = BEARER_AUTH_PATTERN.matcher(result)
+                .replaceAll("$1" + quotedRedacted);
+        result = XBL3_TOKEN_PATTERN.matcher(result)
+                .replaceAll("$1" + quotedRedacted);
         return result;
     }
 
     /**
-     * Extracts and redacts the message from {@code throwable} (falling back to simple class name).
+     * Extracts and redacts the message from {@code throwable} (falling back to simple class name),
+     * masking any known secret literals as well as common token patterns.
      */
-    public static String redactThrowableMessage(Throwable throwable, String knownAccessToken) {
+    public static String redactThrowableMessage(Throwable throwable, String... knownSecrets) {
         if (throwable == null) {
             return "";
         }
@@ -89,6 +111,6 @@ public final class LaunchLogRedactor {
         if (msg == null || msg.isBlank()) {
             return throwable.getClass().getSimpleName();
         }
-        return redactText(msg, knownAccessToken);
+        return redactText(msg, knownSecrets);
     }
 }

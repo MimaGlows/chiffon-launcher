@@ -28,22 +28,30 @@ function SidebarStageRow({
   const logoPath = presentation?.presentation.logo?.local_path;
 
   const statusDotClass =
-    stage.state === "SYNCING"
-      ? "bg-sky-400 animate-pulse"
-      : stage.state === "ERROR"
-        ? "bg-red-400"
-        : stage.last_synced_version
-          ? "bg-emerald-400"
-          : "bg-zinc-500";
+    stage.state === "RUNNING"
+      ? "bg-emerald-400 animate-pulse"
+      : stage.state === "LAUNCHING"
+        ? "bg-amber-400 animate-pulse"
+        : stage.state === "SYNCING"
+          ? "bg-sky-400 animate-pulse"
+          : stage.state === "ERROR"
+            ? "bg-red-400"
+            : stage.last_synced_version
+              ? "bg-emerald-400"
+              : "bg-zinc-500";
 
   const statusLabel =
-    stage.state === "SYNCING"
-      ? "同步中"
-      : stage.state === "ERROR"
-        ? "同步异常"
-        : stage.last_synced_version
-          ? `v${stage.last_synced_version}`
-          : "未同步";
+    stage.state === "RUNNING"
+      ? "运行中"
+      : stage.state === "LAUNCHING"
+        ? "启动中"
+        : stage.state === "SYNCING"
+          ? "同步中"
+          : stage.state === "ERROR"
+            ? "同步异常"
+            : stage.last_synced_version
+              ? `v${stage.last_synced_version}`
+              : "未同步";
 
   return (
     <button

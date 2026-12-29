@@ -1,3 +1,4 @@
+use crate::auth::AuthManager;
 use crate::sidecar::{SidecarError, SidecarSupervisor, EVENT_GAME_STATE_CHANGED};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -162,18 +163,40 @@ impl GameProcessManager {
     }
 
     /// Full orchestrated launch invoked by the `game_launch` Tauri command:
-    /// 1. Reserves per-stage launch slot.
-    /// 2. Calls internal Java RPC `launch.prepare` (never exposed to frontend whitelist).
-    /// 3. Reports `LAUNCHING` to Java sidecar (best-effort).
-    /// 4. Spawns detached OS child process with null stdin & file-backed stdout/stderr.
-    /// 5. Reports `RUNNING` to Java sidecar and returns ONLY a sanitized summary (never `args`/`env`).
+    /// 1. Validates `stage_id` and rejects any frontend-supplied `auth` object.
+    /// 2. Reserves per-stage launch slot.
+    /// 3. Resolves valid MSA credentials from `AuthManager` (silently refreshing if missing/expiring within 5 min).
+    /// 4. Calls internal Java RPC `launch.prepare` (never exposed to frontend whitelist) with `mode: "msa"`.
+    /// 5. Reports `LAUNCHING` to Java sidecar (best-effort).
+    /// 6. Spawns detached OS child process with null stdin & file-backed stdout/stderr.
+    /// 7. Reports `RUNNING` to Java sidecar and returns ONLY a sanitized summary (never `args`/`env`).
     pub async fn launch_with_sidecar(
         self: &Arc<Self>,
         app: &AppHandle,
         supervisor: &Arc<SidecarSupervisor>,
+        auth_manager: &Arc<AuthManager>,
         params: Value,
     ) -> Result<RunningGameSummary, SidecarError> {
-        let stage_id = params
+        let mut prepare_obj = params
+            .as_object()
+            .cloned()
+            .ok_or_else(|| SidecarError {
+                code: "INVALID_PARAMS".to_string(),
+                message: "Launch parameters must be a JSON object".to_string(),
+                retryable: false,
+                details: None,
+            })?;
+
+        if prepare_obj.contains_key("auth") {
+            return Err(SidecarError {
+                code: "INVALID_PARAMS".to_string(),
+                message: "Parameter 'auth' is managed internally by AuthManager and must not be supplied by frontend".to_string(),
+                retryable: false,
+                details: None,
+            });
+        }
+
+        let stage_id = prepare_obj
             .get("stage_id")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -188,8 +211,22 @@ impl GameProcessManager {
 
         let mut slot_guard = self.reserve_launching(&stage_id)?;
 
+        // Resolve authenticated MSA session (auto-refreshing if missing or expiring within 5 minutes)
+        let msa_auth = auth_manager.resolve_launch_auth(app, supervisor).await?;
+        prepare_obj.insert(
+            "auth".to_string(),
+            json!({
+                "mode": "msa",
+                "username": msa_auth.username,
+                "uuid": msa_auth.uuid,
+                "access_token": msa_auth.access_token,
+            }),
+        );
+
         // Step 1: Prepare LaunchSpec in Java sidecar (internal RPC)
-        let raw_spec = supervisor.call_internal_rpc("launch.prepare", params).await?;
+        let raw_spec = supervisor
+            .call_internal_rpc("launch.prepare", Value::Object(prepare_obj))
+            .await?;
         let spec: LaunchSpec = serde_json::from_value(raw_spec).map_err(|e| SidecarError {
             code: "LAUNCH_PREPARE_FAILED".to_string(),
             message: format!("Invalid LaunchSpec returned by sidecar: {e}"),

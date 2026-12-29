@@ -10,10 +10,12 @@ import {
   MessageSquareText,
   MessagesSquare,
   Pin,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Square,
   Terminal,
   Trash2,
   Tv,
@@ -41,6 +43,7 @@ import { StageLogo } from "./StageLogo";
 
 interface StageViewProps {
   onOpenAddSource: () => void;
+  onOpenAuth: () => void;
   onOpenPlan: (stageId: string) => void;
   onOpenRemove: (stage: StageSummary) => void;
   onOpenTasks: () => void;
@@ -111,18 +114,32 @@ function AnnouncementEntry({ item }: { item: StageAnnouncement }) {
 
 function StageActionBar({
   stage,
+  onOpenAuth,
   onOpenPlan,
   onOpenRemove,
   onOpenTasks,
   onOpenDiagnostics,
 }: {
   stage: StageSummary;
+  onOpenAuth: () => void;
   onOpenPlan: (stageId: string) => void;
   onOpenRemove: (stage: StageSummary) => void;
   onOpenTasks: () => void;
   onOpenDiagnostics: () => void;
 }) {
   const activeTask = useStageActiveTask(stage.stage_id);
+  const runningGame = useSidecarStore(
+    (s) => s.runningGames[stage.stage_id] ?? null,
+  );
+  const isLaunching = useSidecarStore((s) =>
+    Boolean(s.launchingStages[stage.stage_id]),
+  );
+  const isTerminating = useSidecarStore((s) =>
+    Boolean(s.pendingActions[`terminate:${stage.stage_id}`]),
+  );
+  const launchError = useSidecarStore(
+    (s) => s.launchErrorsByStage[stage.stage_id] ?? null,
+  );
   const isRefreshing = useSidecarStore(
     (s) => Boolean(s.stageRefreshing[stage.stage_id]),
   );
@@ -134,13 +151,23 @@ function StageActionBar({
   );
   const isReady = useSidecarStore((s) => s.lifecycle?.state === "READY");
   const applyStage = useSidecarStore((s) => s.applyStage);
+  const launchStage = useSidecarStore((s) => s.launchStage);
+  const terminateGame = useSidecarStore((s) => s.terminateGame);
   const refreshStage = useSidecarStore((s) => s.refreshStage);
   const planStage = useSidecarStore((s) => s.planStage);
 
-  const isSyncing = stage.state === "SYNCING" || Boolean(activeTask);
-  const isError = stage.state === "ERROR" && !isSyncing;
+  const isRunning =
+    Boolean(runningGame && runningGame.state === "RUNNING") ||
+    stage.state === "RUNNING";
+  const isSyncing =
+    !isRunning && (stage.state === "SYNCING" || Boolean(activeTask));
+  const isSynced = Boolean(stage.last_synced_version);
+  const isError = stage.state === "ERROR" && !isSyncing && !isRunning;
   const lastError = stage.last_error;
-  const lastErrorInfo = lastError ? resolveErrorMessage(lastError) : null;
+  const displayError = launchError ?? lastError;
+  const displayErrorInfo = displayError
+    ? resolveErrorMessage(displayError)
+    : null;
 
   const progressPct = activeTask
     ? activeTask.bytes_total && activeTask.bytes_total > 0
@@ -156,29 +183,36 @@ function StageActionBar({
         : 0
     : 0;
 
-  let primaryLabel = stage.last_synced_version ? "同步更新" : "立即同步";
+  let syncLabel = isSynced ? "同步更新" : "立即同步";
   if (isApplying) {
-    primaryLabel = "提交任务…";
+    syncLabel = "提交任务…";
   } else if (activeTask) {
     if (activeTask.status === "QUEUED") {
-      primaryLabel = `排队中 #${activeTask.queue_position ?? "?"}`;
+      syncLabel = `排队中 #${activeTask.queue_position ?? "?"}`;
     } else if (activeTask.status === "CANCELLING") {
-      primaryLabel = "正在取消…";
+      syncLabel = "正在取消…";
     } else {
-      primaryLabel = `同步中 ${progressPct}%`;
+      syncLabel = `${activeTask.type === "runtime" ? "准备 Java" : activeTask.type === "install" ? "安装核心" : "同步中"} ${progressPct}%`;
     }
   } else if (isSyncing) {
-    primaryLabel = "同步中…";
+    syncLabel = "同步中…";
   } else if (isError && lastError?.retryable) {
-    primaryLabel = "重试同步";
+    syncLabel = "重试同步";
   }
 
-  const handlePrimaryClick = () => {
+  const handleSyncClick = () => {
     if (isSyncing) {
       onOpenTasks();
       return;
     }
     void applyStage(stage.stage_id);
+  };
+
+  const handleLaunchClick = () => {
+    void launchStage(stage.stage_id, {
+      onRequireLogin: onOpenAuth,
+      onOpenTasks,
+    });
   };
 
   const handleReplanFromStale = () => {
@@ -190,9 +224,21 @@ function StageActionBar({
     <div className="relative z-20 flex shrink-0 flex-wrap items-center gap-3 border-t border-white/10 bg-[#0A0D13]/92 px-6 py-3.5">
       {/* Secondary actions (fixed layout — immutable by server stage.json) */}
       <div className="flex flex-wrap items-center gap-2">
+        {isSynced && !isSyncing && !isRunning && (
+          <button
+            type="button"
+            disabled={!isReady || isApplying || isLaunching}
+            onClick={handleSyncClick}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.05] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>{isApplying ? "提交中…" : "同步更新"}</span>
+          </button>
+        )}
+
         <button
           type="button"
-          disabled={!isReady}
+          disabled={!isReady || isRunning}
           onClick={() => onOpenPlan(stage.stage_id)}
           className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.05] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
         >
@@ -214,7 +260,7 @@ function StageActionBar({
 
         <button
           type="button"
-          disabled={!isReady || isSyncing}
+          disabled={!isReady || isSyncing || isRunning || isLaunching}
           onClick={() => onOpenRemove(stage)}
           className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/25 bg-red-500/[0.07] px-3 py-2 text-xs font-medium text-red-200 transition-colors hover:border-red-500/40 hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-40"
         >
@@ -223,30 +269,38 @@ function StageActionBar({
         </button>
       </div>
 
-      {/* Live status hint / structured sync error closure */}
+      {/* Live status hint / structured sync or launch error closure */}
       <div className="flex min-w-0 flex-1 items-center justify-end gap-2 px-2 text-right text-xs">
-        {activeTask ? (
+        {isRunning ? (
+          <span className="inline-flex items-center gap-1.5 truncate text-emerald-300">
+            <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+            <span>
+              游戏运行中
+              {runningGame?.pid ? ` · PID ${runningGame.pid}` : ""}
+            </span>
+          </span>
+        ) : activeTask ? (
           <span className="inline-block max-w-full truncate text-zinc-300">
             {activeTask.status === "QUEUED"
               ? `等待并发槽位 · 队列第 ${activeTask.queue_position ?? "?"} 位`
               : `${activeTask.phase}${activeTask.current_item ? ` · ${activeTask.current_item}` : ""}`}
           </span>
-        ) : lastError && lastErrorInfo ? (
+        ) : displayError && displayErrorInfo ? (
           <div className="flex min-w-0 items-center justify-end gap-2">
             <span
               className={`truncate ${
-                lastErrorInfo.severity === "info"
+                displayErrorInfo.severity === "info"
                   ? "text-sky-300"
-                  : lastErrorInfo.severity === "warning"
+                  : displayErrorInfo.severity === "warning"
                     ? "text-amber-300"
                     : "text-red-300"
               }`}
-              title={`[${lastError.code}] ${lastErrorInfo.guidance}\n${lastError.message}`}
+              title={`[${displayError.code}] ${displayErrorInfo.guidance}\n${displayError.message}`}
             >
-              {lastErrorInfo.title}
+              {displayErrorInfo.title}
             </span>
 
-            {lastError.code === "OPTIONAL_SELECTION_REQUIRED" && (
+            {displayError.code === "OPTIONAL_SELECTION_REQUIRED" && (
               <button
                 type="button"
                 disabled={!isReady}
@@ -257,7 +311,7 @@ function StageActionBar({
               </button>
             )}
 
-            {lastError.code === "PLAN_STALE" && (
+            {displayError.code === "PLAN_STALE" && (
               <button
                 type="button"
                 disabled={!isReady || isPlanning}
@@ -268,7 +322,7 @@ function StageActionBar({
               </button>
             )}
 
-            {isSecurityErrorCode(lastError.code) && (
+            {isSecurityErrorCode(displayError.code) && (
               <button
                 type="button"
                 onClick={onOpenDiagnostics}
@@ -287,32 +341,73 @@ function StageActionBar({
         )}
       </div>
 
-      {/* Primary sync CTA (no fake Launch button in M2) */}
-      <button
-        type="button"
-        disabled={!isReady || isApplying}
-        onClick={handlePrimaryClick}
-        className="relative inline-flex min-w-[148px] items-center justify-center gap-2 overflow-hidden rounded-lg px-5 py-2.5 text-sm font-semibold tracking-wide transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-45"
-        style={{
-          backgroundColor: isError ? "#DC2626" : "var(--stage-accent, #4F8EF7)",
-          color: isError ? "#FFFFFF" : "var(--stage-accent-fg, #090C10)",
-        }}
-      >
-        {activeTask && activeTask.status === "RUNNING" && (
-          <span
-            className="pointer-events-none absolute inset-y-0 left-0 bg-black/20 transition-all"
-            style={{ width: `${progressPct}%` }}
-          />
-        )}
-        <Download className="relative z-10 h-4 w-4" />
-        <span className="relative z-10">{primaryLabel}</span>
-      </button>
+      {/* Primary CTA: Running (status + terminate) | Synced (Launch) | Unsynced/Syncing (Sync) */}
+      {isRunning ? (
+        <div className="flex items-center gap-2">
+          <span className="inline-flex min-w-[96px] items-center justify-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3.5 py-2.5 text-sm font-semibold text-emerald-200">
+            <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+            <span>运行中</span>
+          </span>
+          <button
+            type="button"
+            disabled={isTerminating}
+            onClick={() => void terminateGame(stage.stage_id)}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-500/40 bg-red-600/85 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Square className="h-3.5 w-3.5 fill-current" />
+            <span>{isTerminating ? "结束中…" : "结束进程"}</span>
+          </button>
+        </div>
+      ) : isSynced && !isSyncing ? (
+        <button
+          type="button"
+          disabled={!isReady || isLaunching || isApplying}
+          onClick={handleLaunchClick}
+          className="relative inline-flex min-w-[148px] items-center justify-center gap-2 overflow-hidden rounded-lg px-5 py-2.5 text-sm font-semibold tracking-wide transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-45"
+          style={{
+            backgroundColor: "var(--stage-accent, #4F8EF7)",
+            color: "var(--stage-accent-fg, #090C10)",
+          }}
+        >
+          {isLaunching ? (
+            <Loader2 className="relative z-10 h-4 w-4 animate-spin" />
+          ) : (
+            <Play className="relative z-10 h-4 w-4 fill-current" />
+          )}
+          <span className="relative z-10">
+            {isLaunching ? "准备启动…" : "开始游戏"}
+          </span>
+        </button>
+      ) : (
+        <button
+          type="button"
+          disabled={!isReady || isApplying}
+          onClick={handleSyncClick}
+          className="relative inline-flex min-w-[148px] items-center justify-center gap-2 overflow-hidden rounded-lg px-5 py-2.5 text-sm font-semibold tracking-wide transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-45"
+          style={{
+            backgroundColor: isError
+              ? "#DC2626"
+              : "var(--stage-accent, #4F8EF7)",
+            color: isError ? "#FFFFFF" : "var(--stage-accent-fg, #090C10)",
+          }}
+        >
+          {activeTask && activeTask.status === "RUNNING" && (
+            <span
+              className="pointer-events-none absolute inset-y-0 left-0 bg-black/20 transition-all"
+              style={{ width: `${progressPct}%` }}
+            />
+          )}
+          <Download className="relative z-10 h-4 w-4" />
+          <span className="relative z-10">{syncLabel}</span>
+        </button>
+      )}
     </div>
   );
 }
 
 export function StageView({
   onOpenAddSource,
+  onOpenAuth,
   onOpenPlan,
   onOpenRemove,
   onOpenTasks,
@@ -727,6 +822,7 @@ export function StageView({
       {/* Slot 5: Fixed immutable bottom action bar */}
       <StageActionBar
         stage={stage}
+        onOpenAuth={onOpenAuth}
         onOpenPlan={onOpenPlan}
         onOpenRemove={onOpenRemove}
         onOpenTasks={onOpenTasks}

@@ -1,9 +1,15 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type {
+  AuthStatus,
+  DeviceCodePrompt,
+  GameTerminateResult,
+  InstallEnsureResponse,
   LegalTexts,
   LifecycleSnapshot,
   PlatformInfo,
   RpcError,
+  RunningGameSummary,
+  RuntimeEnsureResponse,
   ServerStatusResult,
   SourceInspectResult,
   SourceRemoveResult,
@@ -73,6 +79,49 @@ export async function restartSidecarProcess(): Promise<LifecycleSnapshot> {
 
 export async function confirmAppClose(): Promise<void> {
   return invoke<void>("app_confirm_close");
+}
+
+export async function authGetStatus(): Promise<AuthStatus> {
+  return invoke<AuthStatus>("auth_get_status");
+}
+
+export async function authLoginPkce(): Promise<AuthStatus> {
+  return invoke<AuthStatus>("auth_login_pkce");
+}
+
+export async function authLoginDeviceCode(): Promise<DeviceCodePrompt> {
+  return invoke<DeviceCodePrompt>("auth_login_device_code");
+}
+
+export async function authCancelLogin(): Promise<AuthStatus> {
+  return invoke<AuthStatus>("auth_cancel_login");
+}
+
+export async function authLogout(): Promise<AuthStatus> {
+  return invoke<AuthStatus>("auth_logout");
+}
+
+export async function gameLaunch(params: {
+  stage_id: string;
+  join_server?: boolean;
+  quick_play_address?: string | null;
+  min_memory_mb?: number;
+  max_memory_mb?: number;
+  width?: number;
+  height?: number;
+  fullscreen?: boolean;
+}): Promise<RunningGameSummary> {
+  return invoke<RunningGameSummary>("game_launch", { params });
+}
+
+export async function gameTerminate(
+  stageId: string,
+): Promise<GameTerminateResult> {
+  return invoke<GameTerminateResult>("game_terminate", { stageId });
+}
+
+export async function gameListRunning(): Promise<RunningGameSummary[]> {
+  return invoke<RunningGameSummary[]>("game_list_running");
 }
 
 /**
@@ -208,6 +257,29 @@ export function rpcApplySync(
 
 export function rpcCancelSync(taskId: string): Promise<SyncCancelResponse> {
   return sidecarCall<SyncCancelResponse>("sync.cancel", { task_id: taskId });
+}
+
+export function rpcCancelTask(taskId: string): Promise<SyncCancelResponse> {
+  return sidecarCall<SyncCancelResponse>("task.cancel", { task_id: taskId });
+}
+
+export function rpcEnsureJava(params: {
+  stage_id?: string;
+  mc_version?: string;
+  major?: number;
+  force?: boolean;
+}): Promise<RuntimeEnsureResponse> {
+  return sidecarCall<RuntimeEnsureResponse>("runtime.ensureJava", params);
+}
+
+export function rpcEnsureInstall(params: {
+  stage_id?: string;
+  mc_version?: string;
+  loader?: string;
+  loader_version?: string | null;
+  force?: boolean;
+}): Promise<InstallEnsureResponse> {
+  return sidecarCall<InstallEnsureResponse>("install.ensure", params);
 }
 
 export function rpcQueryServer(params: {

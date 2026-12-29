@@ -6,6 +6,7 @@ import {
   Minus,
   Square,
   Terminal,
+  User,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -14,21 +15,26 @@ import { useSidecarStore } from "../store/sidecarStore";
 interface TitleBarProps {
   tasksOpen: boolean;
   diagnosticsOpen: boolean;
+  authOpen: boolean;
   onToggleTasks: () => void;
   onToggleDiagnostics: () => void;
+  onOpenAuth: () => void;
   onOpenAbout: () => void;
 }
 
 export function TitleBar({
   tasksOpen,
   diagnosticsOpen,
+  authOpen,
   onToggleTasks,
   onToggleDiagnostics,
+  onOpenAuth,
   onOpenAbout,
 }: TitleBarProps) {
   const os = useSidecarStore((s) => s.platform?.os ?? "other");
   const lifecycleState = useSidecarStore((s) => s.lifecycle?.state);
   const activeTaskCount = useSidecarStore((s) => s.activeTasks.length);
+  const authStatus = useSidecarStore((s) => s.authStatus);
   const [isMaximized, setIsMaximized] = useState(false);
 
   const isWindows = os === "windows";
@@ -127,6 +133,34 @@ export function TitleBar({
 
       {/* Right utility actions */}
       <div className="flex h-full items-center gap-1 pr-1.5">
+        <button
+          type="button"
+          onClick={onOpenAuth}
+          title={
+            authStatus?.active_account
+              ? `已登录：${authStatus.active_account.username}`
+              : "登录微软正版账号"
+          }
+          className={`relative flex h-7 max-w-[140px] items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
+            authOpen
+              ? "bg-white/12 text-white"
+              : authStatus?.logged_in
+                ? "text-zinc-200 hover:bg-white/[0.07] hover:text-white"
+                : "text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100"
+          }`}
+        >
+          <User className="h-3.5 w-3.5 shrink-0" />
+          <span className="truncate">
+            {authStatus?.active_account?.username ?? "登录"}
+          </span>
+          {authStatus?.logged_in && (
+            <span
+              className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"
+              aria-hidden="true"
+            />
+          )}
+        </button>
+
         <button
           type="button"
           onClick={onToggleTasks}

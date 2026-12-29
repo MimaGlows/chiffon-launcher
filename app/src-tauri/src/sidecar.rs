@@ -33,7 +33,8 @@ pub const EVENT_LIFECYCLE: &str = "sidecar:lifecycle";
 pub const EVENT_CLOSE_REQUESTED: &str = "app:close-requested";
 
 /// Frontend RPC whitelist. `system.shutdown`, `launch.prepare`, `launch.reportState`,
-/// and `launch.syncRunning` are strictly forbidden from the frontend.
+/// `launch.syncRunning`, and all `auth.*` methods (`auth.exchangeCode`, `auth.deviceCode.start`,
+/// `auth.deviceCode.poll`, `auth.refresh`) are strictly forbidden from the frontend.
 pub const ALLOWED_FRONTEND_RPC_METHODS: &[&str] = &[
     "system.ping",
     "system.info",
@@ -546,6 +547,7 @@ struct SupervisorInner {
 }
 
 pub type ReadySyncPayloadProvider = Arc<dyn Fn() -> Option<Value> + Send + Sync>;
+pub type DataDirReadyCallback = Arc<dyn Fn(&Path) + Send + Sync>;
 
 pub struct SidecarSupervisor {
     app: AppHandle,
@@ -553,6 +555,7 @@ pub struct SidecarSupervisor {
     pending: Arc<Mutex<HashMap<u64, PendingRequest>>>,
     logs: Arc<LogStore>,
     ready_sync_provider: Mutex<Option<ReadySyncPayloadProvider>>,
+    data_dir_ready_callback: Mutex<Option<DataDirReadyCallback>>,
     next_request_id: AtomicU64,
     next_generation: AtomicU64,
     restart_epoch: AtomicU64,
@@ -578,6 +581,7 @@ impl SidecarSupervisor {
             pending: Arc::new(Mutex::new(HashMap::new())),
             logs: Arc::new(LogStore::new()),
             ready_sync_provider: Mutex::new(None),
+            data_dir_ready_callback: Mutex::new(None),
             next_request_id: AtomicU64::new(1),
             next_generation: AtomicU64::new(1),
             restart_epoch: AtomicU64::new(0),
@@ -593,6 +597,14 @@ impl SidecarSupervisor {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = Some(provider);
+    }
+
+    pub fn set_data_dir_ready_callback(&self, callback: DataDirReadyCallback) {
+        let mut guard = self
+            .data_dir_ready_callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(callback);
     }
 
     pub fn push_log_line(&self, line: String) {
@@ -922,6 +934,14 @@ impl SidecarSupervisor {
                     let data_path = Path::new(dir);
                     self.logs.configure_data_dir(data_path);
                     self.configure_stage_asset_scope(data_path);
+                    let cb = self
+                        .data_dir_ready_callback
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(callback) = cb {
+                        callback(data_path);
+                    }
                 }
 
                 // Replay any detached running games into the newly booted sidecar BEFORE advertising READY
@@ -1541,6 +1561,10 @@ mod tests {
         for denied in [
             "system.shutdown",
             "auth.login",
+            "auth.exchangeCode",
+            "auth.deviceCode.start",
+            "auth.deviceCode.poll",
+            "auth.refresh",
             "launch.start",
             "launch.prepare",
             "launch.reportState",
