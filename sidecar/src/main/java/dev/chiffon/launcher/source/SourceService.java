@@ -464,7 +464,7 @@ public final class SourceService {
         details.addProperty("stage_id", stageId);
         return new RpcException(
                 RpcErrorCode.STAGE_BUSY,
-                "Stage '" + stageId + "' is currently syncing",
+                "Stage '" + stageId + "' is currently busy (syncing or game running)",
                 details
         );
     }

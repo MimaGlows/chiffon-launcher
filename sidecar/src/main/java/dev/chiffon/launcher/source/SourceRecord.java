@@ -28,6 +28,8 @@ public record SourceRecord(
     public static final String TYPE_CHIFFON = "chiffon";
     public static final String STATE_IDLE = "IDLE";
     public static final String STATE_SYNCING = "SYNCING";
+    public static final String STATE_LAUNCHING = "LAUNCHING";
+    public static final String STATE_RUNNING = "RUNNING";
     public static final String STATE_ERROR = "ERROR";
 
     public SourceRecord {

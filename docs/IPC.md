@@ -1,4 +1,4 @@
-# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3 / M1.4 / M2.1 / M2.3 / M3.1)
+# Chiffon Launcher — Sidecar JSON-RPC 2.0 IPC Contract (M1.2 / M1.3 / M1.4 / M2.1 / M2.3 / M3.1 / M3.2)
 
 Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (**NDJSON**) conforming to **JSON-RPC 2.0**. All logs go strictly to `stderr`.
 
@@ -81,7 +81,7 @@ Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (
 | `STAGE_NOT_FOUND` | `-32033` | `false` | Target `stage_id` does not exist in `sources.json` |
 | `IO_ERROR` | `-32040` | `false` | Corrupt `sources.json`, unsupported `schema_version`, or filesystem I/O error |
 | `TASK_NOT_FOUND` | `-32050` | `false` | `task_id` is not present in `active_tasks` |
-| `STAGE_BUSY` | `-32051` | `true` | Target `stage_id` has an active sync task (`QUEUED`, `RUNNING`, or `CANCELLING`); blocks duplicate `sync.apply`, `sync.setOptionalSelections`, `source.trust`, and `source.remove` |
+| `STAGE_BUSY` | `-32051` | `true` | Target `stage_id` has an active sync task (`QUEUED`, `RUNNING`, or `CANCELLING`) or an active game launch/process (`LAUNCHING` or `RUNNING`); blocks duplicate `sync.apply`, `sync.setOptionalSelections`, `source.trust`, `source.remove`, and `launch.prepare` (while syncing) |
 | `SYNC_CONCURRENCY_LIMIT` | `-32052` | `true` | Global sync FIFO queue cap reached (`32` queued tasks while all concurrent slots are busy) |
 | `PLAN_STALE` | `-32053` | `true` | Remote `release.json` version differs from `expected_version` supplied to `sync.apply` |
 | `OPTIONAL_SELECTION_REQUIRED` | `-32054` | `false` | `allow_optional_prompt` is `true` and manifest declares unanswered optional groups (`details.group_ids`) |
@@ -104,6 +104,12 @@ Transport: private OS `stdin` / `stdout` pipes carrying newline-delimited JSON (
 | `RUNTIME_EXTRACT_FAILED` | `-32085` | `false` | Archive extraction failed or was rejected by Zip Slip / Tar Slip / out-of-bounds symlink / size-bomb guards |
 | `UNSUPPORTED_LOADER` | `-32086` | `false` | Requested mod loader is not one of `vanilla`, `fabric`, or `neoforge` |
 | `INSTALL_FAILED` | `-32087` | `false` | `HMCLCore` game or mod-loader installation failed to complete or verify |
+| `GAME_NOT_INSTALLED` | `-32090` | `false` | Required Minecraft version/loader is not installed (`.chiffon-installed.json` or `<version_id>.json` missing/invalid) |
+| `RUNTIME_NOT_READY` | `-32091` | `false` | Required Java major runtime (`21` for 1.21.x, `25` for 26.x) is not ready |
+| `GAME_ALREADY_RUNNING` | `-32092` | `false` | Target `stage_id` already has a launching or running game process |
+| `GAME_NOT_RUNNING` | `-32093` | `false` | Target `stage_id` does not have an active running game process |
+| `LAUNCH_PREPARE_FAILED` | `-32094` | `false` | Failed to extract natives or assemble `LaunchSpec` via `HMCLCore` |
+| `LAUNCH_SPAWN_FAILED` | `-32095` | `false` | Rust shell failed to spawn detached game process from `LaunchSpec` |
 
 ---
 
@@ -264,7 +270,7 @@ Atomically removes `stage_id` from `sources.json` first, then cleans `<data_dir>
 
 ### 3.5 `system.getState`
 
-Returns the authoritative full backend snapshot. `stages[].state` reflects live runtime state (`"IDLE"`, `"SYNCING"` for `QUEUED` / `RUNNING` / `CANCELLING`, or `"ERROR"`), `stages[].last_error` holds the in-memory failure object (cleared on the next `sync.apply` or successful `source.trust`), and `active_tasks` lists all in-flight tasks ordered with `RUNNING` / `CANCELLING` tasks first (sorted by `started_at` ascending) followed by `QUEUED` tasks (sorted by `queue_position` ascending, 1-based).
+Returns the authoritative full backend snapshot. `stages[].state` reflects live runtime state (`"IDLE"`, `"SYNCING"` for `QUEUED` / `RUNNING` / `CANCELLING` sync tasks, `"LAUNCHING"` / `"RUNNING"` when a game process is active for the stage, or `"ERROR"`), `stages[].last_error` holds the in-memory failure object (cleared on the next `sync.apply` or successful `source.trust`), `active_tasks` lists all in-flight `sync`, `runtime`, and `install` tasks, and `running_games` lists all active launching/running game processes tracked in `RunningGameRegistry`.
 
 **Request:**
 ```json
@@ -303,7 +309,8 @@ Returns the authoritative full backend snapshot. `stages[].state` reflects live 
         "updated_at": "2026-12-26T09:10:00Z"
       }
     ],
-    "active_tasks": []
+    "active_tasks": [],
+    "running_games": []
   }
 }
 ```
@@ -1084,6 +1091,191 @@ Unified cancellation entry point routing `task_id` across active `sync`, `runtim
     "already_cancelling": false,
     "status": "CANCELLED",
     "phase": "DOWNLOADING"
+  }
+}
+```
+
+---
+
+## 9. Game Launch Preparation, Process Detach & Running-State Mutex (M3.2)
+
+### 9.1 Responsibility Split & Security Boundary
+
+- **Java sidecar (`GameLaunchAdapter` / `LaunchService`)**: validates stage state, installation marker (`.chiffon-installed.json`), Java runtime readiness, auth parameters, and quick-play server address; extracts natives via `HMCLCore` and returns a `LaunchSpec` (`executable`, `args`, `env`, `working_dir`, `log_file`). **The Java sidecar NEVER calls `ProcessBuilder.start()` to spawn the game process.**
+- **Rust shell (`GameProcessManager`)**: solely responsible for spawning detached OS processes (Windows `CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW` with automatic fallback to `CREATE_NO_WINDOW` on `ERROR_ACCESS_DENIED`; Unix/macOS `CommandExt::process_group(0)`), redirecting `stdout`/`stderr` directly to `log_file` with `stdin(Stdio::null())` (zero pipes), monitoring exit on a background thread, and replaying active games via `launch.syncRunning` whenever the sidecar restarts.
+- **Frontend isolation**: `launch.prepare`, `launch.reportState`, and `launch.syncRunning` are **strictly excluded** from Rust's `ALLOWED_FRONTEND_RPC_METHODS`. Frontend callers invoke dedicated Tauri commands (`game_launch`, `game_terminate`, `game_list_running`); `game_launch` returns only a sanitized summary (`stage_id`, `version_id`, `pid`, `state`, `started_at`, `log_file`) and never exposes `args` or `env` to the WebView.
+- **QuickPlay & Managed Environment Rules**:
+  - `HMCLCore`'s built-in `QuickPlayOption` is explicitly disabled (`setQuickPlayOption(null)`).
+  - When `join_server` is `true`, the target address is resolved from explicit `quick_play_address` or else from cryptographically verified cached `stage.json` (`quick_play_address` → `server_address`), strictly validated via `ServerAddressParser` (`INVALID_SERVER_ADDRESS` / `-32071` on whitespace, flags, control chars, or invalid syntax), and appended as two separate trailing argument elements: `["--quickPlayMultiplayer", "<normalized_address>"]`.
+  - `CHIFFON_LAUNCHER_MANAGED=1` is unconditionally injected into `LaunchSpec.env`.
+- **Token Redaction**: every log line, `toString()`, and exception message in the launch path redacts `access_token` (including the element following `--accessToken`, inline `--accessToken=...`, and JSON `"access_token": "..."`) to `[REDACTED]`.
+- **Running-State Mutex**: while a `stage_id` is in `LAUNCHING` or `RUNNING` in `RunningGameRegistry` (or preparing), `sync.apply`, `sync.setOptionalSelections`, `source.remove`, and `source.trust` all fail immediately with `STAGE_BUSY` (`-32051`), and duplicate `launch.prepare` fails with `GAME_ALREADY_RUNNING` (`-32092`). Conversely, while a stage is syncing, `launch.prepare` fails with `STAGE_BUSY` (`-32051`). Reporting `EXITED` or `FAILED` releases the mutex.
+
+### 9.2 `launch.prepare` (Internal Rust → Java Only)
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-50",
+  "method": "launch.prepare",
+  "params": {
+    "stage_id": "example-smp",
+    "auth": {
+      "mode": "offline_dev",
+      "username": "Steve",
+      "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+      "access_token": "0"
+    },
+    "join_server": true,
+    "quick_play_address": null,
+    "min_memory_mb": 1024,
+    "max_memory_mb": 4096,
+    "width": 1280,
+    "height": 720,
+    "fullscreen": false,
+    "extra_jvm_args": [],
+    "extra_game_args": []
+  }
+}
+```
+
+- `auth.mode`: `"offline_dev"` (M3.2 local/offline testing; `access_token` optional, defaults to `"0"`) or `"msa"` (M3.3 Microsoft auth; non-blank `access_token` required).
+- `auth.username`: must match `^[A-Za-z0-9_]{1,16}$`.
+- `auth.uuid`: canonical dashed UUID or 32-char compact hex UUID.
+
+**Response (`LaunchSpec`):**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-50",
+  "result": {
+    "stage_id": "example-smp",
+    "version_id": "1.21.1-neoforge-21.1.268",
+    "mc_version": "1.21.1",
+    "executable": "C:\\ChiffonLauncher\\runtime\\jre-21\\bin\\java.exe",
+    "args": [
+      "-Xmx4096m",
+      "...",
+      "--accessToken",
+      "<redacted-in-logs-only>",
+      "--quickPlayMultiplayer",
+      "play.example.com"
+    ],
+    "env": {
+      "CHIFFON_LAUNCHER_MANAGED": "1"
+    },
+    "working_dir": "C:\\ChiffonLauncher\\data\\instances\\example-smp",
+    "log_file": "C:\\ChiffonLauncher\\data\\instances\\example-smp\\logs\\chiffon-launch-20261229-090000.log",
+    "quick_play_address": "play.example.com"
+  }
+}
+```
+
+### 9.3 `launch.reportState` (Internal Rust → Java Only)
+
+Updates `RunningGameRegistry` for `stage_id` (`"LAUNCHING"`, `"RUNNING"`, `"EXITED"`, or `"FAILED"`) and emits `event.gameStateChanged`.
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-51",
+  "method": "launch.reportState",
+  "params": {
+    "stage_id": "example-smp",
+    "version_id": "1.21.1-neoforge-21.1.268",
+    "state": "RUNNING",
+    "pid": 24680,
+    "exit_code": null,
+    "crashed": false,
+    "started_at": "2026-12-29T09:00:01Z",
+    "log_file": "C:\\ChiffonLauncher\\data\\instances\\example-smp\\logs\\chiffon-launch-20261229-090000.log"
+  }
+}
+```
+
+**Response:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-51",
+  "result": {
+    "stage_id": "example-smp",
+    "version_id": "1.21.1-neoforge-21.1.268",
+    "state": "RUNNING",
+    "pid": 24680,
+    "exit_code": null,
+    "crashed": false,
+    "log_file": "C:\\ChiffonLauncher\\data\\instances\\example-smp\\logs\\chiffon-launch-20261229-090000.log",
+    "timestamp": "2026-12-29T09:00:01Z"
+  }
+}
+```
+
+### 9.4 `launch.syncRunning` (Internal Rust → Java Only)
+
+Atomically replaces `RunningGameRegistry` with the authoritative list of running games managed by Rust (replayed on every sidecar `READY` handshake after restart).
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-52",
+  "method": "launch.syncRunning",
+  "params": {
+    "games": [
+      {
+        "stage_id": "example-smp",
+        "version_id": "1.21.1-neoforge-21.1.268",
+        "pid": 24680,
+        "state": "RUNNING",
+        "started_at": "2026-12-29T09:00:01Z",
+        "log_file": "C:\\ChiffonLauncher\\data\\instances\\example-smp\\logs\\chiffon-launch-20261229-090000.log"
+      }
+    ]
+  }
+}
+```
+
+**Response:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-52",
+  "result": {
+    "synced_count": 1,
+    "running_games": [
+      {
+        "stage_id": "example-smp",
+        "version_id": "1.21.1-neoforge-21.1.268",
+        "pid": 24680,
+        "started_at": "2026-12-29T09:00:01Z",
+        "state": "RUNNING",
+        "log_file": "C:\\ChiffonLauncher\\data\\instances\\example-smp\\logs\\chiffon-launch-20261229-090000.log"
+      }
+    ]
+  }
+}
+```
+
+### 9.5 `event.gameStateChanged` Notification
+
+Emitted whenever `launch.reportState` updates a stage's game lifecycle state (forwarded by Rust to Tauri event `sidecar:game-state-changed`; if the sidecar is unavailable when a game exits, Rust emits `sidecar:game-state-changed` directly with the identical schema):
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "event.gameStateChanged",
+  "params": {
+    "stage_id": "example-smp",
+    "version_id": "1.21.1-neoforge-21.1.268",
+    "state": "EXITED",
+    "pid": 24680,
+    "exit_code": 0,
+    "crashed": false,
+    "log_file": "C:\\ChiffonLauncher\\data\\instances\\example-smp\\logs\\chiffon-launch-20261229-090000.log",
+    "timestamp": "2026-12-29T09:30:00Z"
   }
 }
 ```

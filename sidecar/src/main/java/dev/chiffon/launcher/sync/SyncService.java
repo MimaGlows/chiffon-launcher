@@ -112,6 +112,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -173,6 +174,7 @@ public final class SyncService {
     private final List<ActiveSyncTask> queuedTasks = new ArrayList<>();
     private final AtomicLong taskCreationOrder = new AtomicLong(0L);
     private final ConcurrentHashMap<String, StageRuntimeState> stageRuntimeStates = new ConcurrentHashMap<>();
+    private volatile Predicate<String> externalStageBusyChecker = stageId -> false;
     private volatile boolean shuttingDown;
 
     public record PlanRequest(String stageId, int timeoutMs) {
@@ -330,6 +332,10 @@ public final class SyncService {
 
     public boolean isShuttingDown() {
         return shuttingDown;
+    }
+
+    public void setExternalStageBusyChecker(Predicate<String> externalStageBusyChecker) {
+        this.externalStageBusyChecker = externalStageBusyChecker != null ? externalStageBusyChecker : stageId -> false;
     }
 
     public boolean isStageBusy(String stageId) {
@@ -619,6 +625,9 @@ public final class SyncService {
             if (activeByStage.containsKey(stageId)) {
                 throw stageBusyException(stageId);
             }
+            if (externalStageBusyChecker.test(stageId)) {
+                throw gameRunningBusyException(stageId);
+            }
 
             Path instanceDir = resolveInstanceDir(stageId);
             Set<String> nextEnabled = new LinkedHashSet<>();
@@ -690,6 +699,9 @@ public final class SyncService {
             ensureNotShuttingDown();
             if (activeByStage.containsKey(stageId)) {
                 throw stageBusyException(stageId);
+            }
+            if (externalStageBusyChecker.test(stageId)) {
+                throw gameRunningBusyException(stageId);
             }
 
             queuedAt = Instant.now(clock);
@@ -1919,6 +1931,17 @@ public final class SyncService {
         return new RpcException(
                 RpcErrorCode.STAGE_BUSY,
                 "Stage '" + stageId + "' is currently syncing",
+                details
+        );
+    }
+
+    private static RpcException gameRunningBusyException(String stageId) {
+        JsonObject details = new JsonObject();
+        details.addProperty("stage_id", stageId);
+        details.addProperty("reason", "GAME_RUNNING");
+        return new RpcException(
+                RpcErrorCode.STAGE_BUSY,
+                "Stage '" + stageId + "' currently has a launching or running game",
                 details
         );
     }
