@@ -28,10 +28,12 @@ pub const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
 
 pub const EVENT_PROGRESS: &str = "sidecar:progress";
 pub const EVENT_TASK_FINISHED: &str = "sidecar:task-finished";
+pub const EVENT_GAME_STATE_CHANGED: &str = "sidecar:game-state-changed";
 pub const EVENT_LIFECYCLE: &str = "sidecar:lifecycle";
 pub const EVENT_CLOSE_REQUESTED: &str = "app:close-requested";
 
-/// Frontend RPC whitelist. `system.shutdown` is strictly forbidden from the frontend.
+/// Frontend RPC whitelist. `system.shutdown`, `launch.prepare`, `launch.reportState`,
+/// and `launch.syncRunning` are strictly forbidden from the frontend.
 pub const ALLOWED_FRONTEND_RPC_METHODS: &[&str] = &[
     "system.ping",
     "system.info",
@@ -543,11 +545,14 @@ struct SupervisorInner {
     active_tasks: ActiveTaskTracker,
 }
 
+pub type ReadySyncPayloadProvider = Arc<dyn Fn() -> Option<Value> + Send + Sync>;
+
 pub struct SidecarSupervisor {
     app: AppHandle,
     inner: Mutex<SupervisorInner>,
     pending: Arc<Mutex<HashMap<u64, PendingRequest>>>,
     logs: Arc<LogStore>,
+    ready_sync_provider: Mutex<Option<ReadySyncPayloadProvider>>,
     next_request_id: AtomicU64,
     next_generation: AtomicU64,
     restart_epoch: AtomicU64,
@@ -572,6 +577,7 @@ impl SidecarSupervisor {
             }),
             pending: Arc::new(Mutex::new(HashMap::new())),
             logs: Arc::new(LogStore::new()),
+            ready_sync_provider: Mutex::new(None),
             next_request_id: AtomicU64::new(1),
             next_generation: AtomicU64::new(1),
             restart_epoch: AtomicU64::new(0),
@@ -579,6 +585,18 @@ impl SidecarSupervisor {
             close_confirmed: AtomicBool::new(false),
             lifecycle_op_lock: Mutex::new(()),
         })
+    }
+
+    pub fn set_ready_sync_provider(&self, provider: ReadySyncPayloadProvider) {
+        let mut guard = self
+            .ready_sync_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(provider);
+    }
+
+    pub fn push_log_line(&self, line: String) {
+        self.logs.push_line(line);
     }
 
     pub fn start_in_background(self: &Arc<Self>) {
@@ -621,6 +639,17 @@ impl SidecarSupervisor {
         if !is_allowed_frontend_rpc_method(method) {
             return Err(SidecarError::method_not_allowed(method));
         }
+        self.call_internal_rpc(method, params.unwrap_or_else(|| json!({})))
+            .await
+    }
+
+    /// Internal Rust-only RPC entry point bypassing the frontend method whitelist
+    /// (used for `launch.prepare`, `launch.reportState`, and `launch.syncRunning`).
+    pub async fn call_internal_rpc(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, SidecarError> {
         {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.state != LifecycleState::Ready {
@@ -630,9 +659,8 @@ impl SidecarSupervisor {
                 )));
             }
         }
-        let params_val = params.unwrap_or_else(|| json!({}));
         let timeout = rpc_timeout_for_method(method);
-        self.send_rpc(method, params_val, timeout).await
+        self.send_rpc(method, params, timeout).await
     }
 
     pub fn restart_blocking(self: &Arc<Self>) -> Result<LifecycleSnapshot, SidecarError> {
@@ -894,6 +922,28 @@ impl SidecarSupervisor {
                     let data_path = Path::new(dir);
                     self.logs.configure_data_dir(data_path);
                     self.configure_stage_asset_scope(data_path);
+                }
+
+                // Replay any detached running games into the newly booted sidecar BEFORE advertising READY
+                let sync_payload = {
+                    let provider = self
+                        .ready_sync_provider
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    provider.and_then(|f| f())
+                };
+                if let Some(payload) = sync_payload {
+                    if let Err(err) = tauri::async_runtime::block_on(self.send_rpc(
+                        "launch.syncRunning",
+                        payload,
+                        HANDSHAKE_TIMEOUT,
+                    )) {
+                        self.logs.push_line(format!(
+                            "[supervisor] Failed to replay running games via launch.syncRunning: [{}] {}",
+                            err.code, err.message
+                        ));
+                    }
                 }
 
                 {
@@ -1193,6 +1243,9 @@ impl SidecarSupervisor {
                 }
                 let _ = self.app.emit(EVENT_TASK_FINISHED, params);
             }
+            "event.gameStateChanged" => {
+                let _ = self.app.emit(EVENT_GAME_STATE_CHANGED, params);
+            }
             other => {
                 self.logs
                     .push_line(format!("[supervisor] Unhandled notification: {other}"));
@@ -1489,6 +1542,9 @@ mod tests {
             "system.shutdown",
             "auth.login",
             "launch.start",
+            "launch.prepare",
+            "launch.reportState",
+            "launch.syncRunning",
             "runtime.install",
             "",
             "system.ping ",

@@ -190,6 +190,31 @@ public final class StageService {
      * Returns {@link Optional#empty()} when no active verified cache exists or {@code server_address} is unset.
      */
     public Optional<String> readVerifiedServerAddress(String stageId) {
+        return readVerifiedCachedManifest(stageId)
+                .map(StageManifest::serverAddress)
+                .filter(s -> !s.isBlank());
+    }
+
+    /**
+     * Reads and cryptographically re-verifies the cached {@code stage.json} for {@code stageId}
+     * and returns its quick-play address following precedence {@code quick_play_address} &rarr; {@code server_address}.
+     *
+     * <p>Throws {@link RpcErrorCode#STAGE_NOT_FOUND} when {@code stageId} is absent from {@link SourceStore}.
+     * Returns {@link Optional#empty()} when no active verified cache exists or neither field is configured.
+     */
+    public Optional<String> readVerifiedQuickPlayAddress(String stageId) {
+        return readVerifiedCachedManifest(stageId).flatMap(manifest -> {
+            if (manifest.quickPlayAddress() != null && !manifest.quickPlayAddress().isBlank()) {
+                return Optional.of(manifest.quickPlayAddress().trim());
+            }
+            if (manifest.serverAddress() != null && !manifest.serverAddress().isBlank()) {
+                return Optional.of(manifest.serverAddress().trim());
+            }
+            return Optional.empty();
+        });
+    }
+
+    private Optional<StageManifest> readVerifiedCachedManifest(String stageId) {
         String validatedStageId = SourceValidators.validateStageId(stageId);
         return store.withReadLock(() -> {
             SourceRecord record = store.findByStageId(validatedStageId)
@@ -233,7 +258,7 @@ public final class StageService {
                         pinnedKey,
                         record.packId()
                 );
-                return Optional.ofNullable(verified.manifest().serverAddress());
+                return Optional.of(verified.manifest());
             } catch (IOException e) {
                 throw new RpcException(
                         RpcErrorCode.IO_ERROR,

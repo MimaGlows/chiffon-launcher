@@ -10,9 +10,13 @@ import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import dev.chiffon.launcher.adapter.GameInstallAdapter;
+import dev.chiffon.launcher.adapter.GameLaunchAdapter;
 import dev.chiffon.launcher.adapter.HmclGameInstallAdapter;
+import dev.chiffon.launcher.adapter.HmclGameLaunchAdapter;
 import dev.chiffon.launcher.config.LauncherConfigStore;
 import dev.chiffon.launcher.install.GameInstallService;
+import dev.chiffon.launcher.launch.LaunchLogRedactor;
+import dev.chiffon.launcher.launch.LaunchService;
 import dev.chiffon.launcher.runtime.DefaultRuntimeCatalogProvider;
 import dev.chiffon.launcher.runtime.JavaRuntimeInspector;
 import dev.chiffon.launcher.runtime.RuntimeArchiveExtractor;
@@ -38,6 +42,7 @@ import java.io.Writer;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -83,6 +88,7 @@ public final class JsonRpcServer {
     private final SharedResourceCoordinator sharedResourceCoordinator;
     private final RuntimeService runtimeService;
     private final GameInstallService gameInstallService;
+    private final LaunchService launchService;
     private final ExecutorService stageRefreshExecutor;
     private final ExecutorService statusQueryExecutor;
     private final ExecutorService runtimeInspectExecutor;
@@ -192,6 +198,23 @@ public final class JsonRpcServer {
                 this::emitNotification,
                 ProgressThrottler.DEFAULT_WINDOW_MS
         );
+        GameLaunchAdapter launchAdapter = new HmclGameLaunchAdapter(
+                this.dataDir.resolve("shared"),
+                this.sidecarVersion,
+                clock
+        );
+        this.launchService = new LaunchService(
+                this.dataDir,
+                sourceService.store(),
+                this.stageService,
+                this.runtimeService,
+                installAdapter,
+                launchAdapter,
+                this.syncService::isStageBusy,
+                clock,
+                this::emitNotification
+        );
+        this.syncService.setExternalStageBusyChecker(this.launchService::isStageActive);
         this.stageRefreshExecutor = createStageRefreshExecutor();
         this.statusQueryExecutor = createStatusQueryExecutor();
         this.runtimeInspectExecutor = createRuntimeInspectExecutor();
@@ -276,6 +299,48 @@ public final class JsonRpcServer {
             long maxRuntimeArchiveBytes,
             Path hostJavaHomeOverride
     ) {
+        this(
+                sidecarVersion,
+                dataDir,
+                dataDirMode,
+                cacheDir,
+                outputWriter,
+                notificationSink,
+                progressThrottleMs,
+                commitOperationHookSupplier,
+                preDownloadTestHook,
+                maxConcurrentSyncs,
+                maxQueuedSyncs,
+                runtimePlatform,
+                runtimeInspector,
+                runtimeCatalogProvider,
+                gameInstallAdapter,
+                null,
+                maxRuntimeArchiveBytes,
+                hostJavaHomeOverride
+        );
+    }
+
+    public JsonRpcServer(
+            String sidecarVersion,
+            Path dataDir,
+            String dataDirMode,
+            Path cacheDir,
+            Writer outputWriter,
+            Consumer<String> notificationSink,
+            long progressThrottleMs,
+            Supplier<TransactionCommitter.OperationHook> commitOperationHookSupplier,
+            Runnable preDownloadTestHook,
+            int maxConcurrentSyncs,
+            int maxQueuedSyncs,
+            RuntimePlatform runtimePlatform,
+            JavaRuntimeInspector runtimeInspector,
+            RuntimeCatalogProvider runtimeCatalogProvider,
+            GameInstallAdapter gameInstallAdapter,
+            GameLaunchAdapter gameLaunchAdapter,
+            long maxRuntimeArchiveBytes,
+            Path hostJavaHomeOverride
+    ) {
         this.sidecarVersion = Objects.requireNonNull(sidecarVersion, "sidecarVersion");
         this.dataDir = Objects.requireNonNull(dataDir, "dataDir").toAbsolutePath().normalize();
         this.dataDirMode = Objects.requireNonNull(dataDirMode, "dataDirMode");
@@ -345,11 +410,28 @@ public final class JsonRpcServer {
                 progressThrottleMs
         );
 
+        GameLaunchAdapter effectiveLaunchAdapter = gameLaunchAdapter != null
+                ? gameLaunchAdapter
+                : new HmclGameLaunchAdapter(this.dataDir.resolve("shared"), this.sidecarVersion, clock);
+
+        this.launchService = new LaunchService(
+                this.dataDir,
+                store,
+                this.stageService,
+                this.runtimeService,
+                effectiveInstallAdapter,
+                effectiveLaunchAdapter,
+                this.syncService::isStageBusy,
+                clock,
+                this::emitNotification
+        );
+        this.syncService.setExternalStageBusyChecker(this.launchService::isStageActive);
+
         this.sourceService = new SourceService(
                 store,
                 verifier,
                 clock,
-                this.syncService::isStageBusy,
+                stageId -> this.syncService.isStageBusy(stageId) || this.launchService.isStageActive(stageId),
                 this.syncService::clearStageError,
                 stageId -> {
                     this.syncService.removeStageRuntimeState(stageId);
@@ -412,6 +494,10 @@ public final class JsonRpcServer {
 
     public GameInstallService gameInstallService() {
         return gameInstallService;
+    }
+
+    public LaunchService launchService() {
+        return launchService;
     }
 
     public SharedResourceCoordinator sharedResourceCoordinator() {
@@ -621,6 +707,7 @@ public final class JsonRpcServer {
         syncService.initiateShutdown();
         runtimeService.initiateShutdown();
         gameInstallService.initiateShutdown();
+        launchService.initiateShutdown();
         sharedResourceCoordinator.cancelAll();
     }
 
@@ -750,18 +837,28 @@ public final class JsonRpcServer {
                 case "status.queryServer" -> new DispatchOutcome(
                         isNotification ? null : resultJson(id, handleStatusQueryServer(params)),
                         false);
+                case "launch.prepare" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleLaunchPrepare(params)),
+                        false);
+                case "launch.reportState" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleLaunchReportState(params)),
+                        false);
+                case "launch.syncRunning" -> new DispatchOutcome(
+                        isNotification ? null : resultJson(id, handleLaunchSyncRunning(params)),
+                        false);
                 default -> new DispatchOutcome(
                         isNotification ? null : errorJson(id, RpcErrorCode.METHOD_NOT_FOUND, "Method not found: " + method, null),
                         false);
             };
         } catch (RpcException e) {
             return new DispatchOutcome(
-                    isNotification ? null : errorJson(id, e.errorCode(), e.getMessage(), e.details()),
+                    isNotification ? null : errorJson(id, e.errorCode(), LaunchLogRedactor.redactText(e.getMessage(), null), e.details()),
                     false);
         } catch (Throwable t) {
-            System.err.println("[chiffon-sidecar] Unhandled error in method " + method + ": " + t);
+            String sanitized = LaunchLogRedactor.redactThrowableMessage(t, null);
+            System.err.println("[chiffon-sidecar] Unhandled error in method " + method + ": " + t.getClass().getName() + ": " + sanitized);
             return new DispatchOutcome(
-                    isNotification ? null : errorJson(id, RpcErrorCode.INTERNAL_ERROR, "Internal error: " + t.getMessage(), null),
+                    isNotification ? null : errorJson(id, RpcErrorCode.INTERNAL_ERROR, "Internal error: " + sanitized, null),
                     false);
         }
     }
@@ -817,6 +914,7 @@ public final class JsonRpcServer {
             activeTasks.add(el);
         }
         result.add("active_tasks", activeTasks);
+        result.add("running_games", launchService.snapshotRunningGames());
         return result;
     }
 
@@ -1023,13 +1121,98 @@ public final class JsonRpcServer {
         return serverStatusService.queryServer(new ServerStatusService.QueryRequest(stageId, force, timeoutMs));
     }
 
+    private JsonObject handleLaunchPrepare(JsonObject params) {
+        if (shuttingDown) {
+            throw new RpcException(RpcErrorCode.SHUTTING_DOWN, "Sidecar is shutting down");
+        }
+        String stageId = requireStringParam(params, "stage_id");
+        JsonObject authObj = requireObjectParam(params, "auth");
+        LaunchService.AuthInput auth = new LaunchService.AuthInput(
+                optionalStringParam(authObj, "mode"),
+                optionalStringParam(authObj, "username"),
+                optionalStringParam(authObj, "uuid"),
+                optionalStringParam(authObj, "access_token")
+        );
+        String quickPlayAddress = optionalStringParam(params, "quick_play_address");
+        boolean joinServer = optionalBooleanParam(params, "join_server", quickPlayAddress != null && !quickPlayAddress.isBlank());
+        Integer minMemoryMb = optionalNullableIntParam(params, "min_memory_mb");
+        Integer maxMemoryMb = optionalNullableIntParam(params, "max_memory_mb");
+        Integer width = optionalNullableIntParam(params, "width");
+        Integer height = optionalNullableIntParam(params, "height");
+        boolean fullscreen = optionalBooleanParam(params, "fullscreen", false);
+        List<String> extraJvmArgs = optionalStringListParam(params, "extra_jvm_args");
+        List<String> extraGameArgs = optionalStringListParam(params, "extra_game_args");
+
+        return launchService.prepare(new LaunchService.PrepareRequest(
+                stageId,
+                auth,
+                joinServer,
+                quickPlayAddress,
+                minMemoryMb,
+                maxMemoryMb,
+                width,
+                height,
+                fullscreen,
+                extraJvmArgs,
+                extraGameArgs
+        ));
+    }
+
+    private JsonObject handleLaunchReportState(JsonObject params) {
+        String stageId = requireStringParam(params, "stage_id");
+        String state = requireStringParam(params, "state");
+        String versionId = optionalStringParam(params, "version_id");
+        Long pid = optionalNullableLongParam(params, "pid");
+        Integer exitCode = optionalNullableIntParam(params, "exit_code");
+        boolean crashed = optionalBooleanParam(params, "crashed", false);
+        String startedAt = optionalStringParam(params, "started_at");
+        String logFile = optionalStringParam(params, "log_file");
+
+        return launchService.reportState(new LaunchService.ReportStateRequest(
+                stageId,
+                versionId,
+                state,
+                pid,
+                exitCode,
+                crashed,
+                startedAt,
+                logFile
+        ));
+    }
+
+    private JsonObject handleLaunchSyncRunning(JsonObject params) {
+        JsonElement gamesEl = params.get("games");
+        if (gamesEl == null || gamesEl.isJsonNull() || !gamesEl.isJsonArray()) {
+            throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Missing required array parameter 'games'");
+        }
+        JsonArray gamesArr = gamesEl.getAsJsonArray();
+        List<LaunchService.SyncRunningEntryInput> entries = new ArrayList<>(gamesArr.size());
+        for (int i = 0; i < gamesArr.size(); i++) {
+            JsonElement item = gamesArr.get(i);
+            if (item == null || !item.isJsonObject()) {
+                throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Element games[" + i + "] must be an object");
+            }
+            JsonObject obj = item.getAsJsonObject();
+            entries.add(new LaunchService.SyncRunningEntryInput(
+                    requireStringParam(obj, "stage_id"),
+                    optionalStringParam(obj, "version_id"),
+                    optionalNullableLongParam(obj, "pid"),
+                    optionalStringParam(obj, "state"),
+                    optionalStringParam(obj, "started_at"),
+                    optionalStringParam(obj, "log_file")
+            ));
+        }
+        return launchService.syncRunning(entries);
+    }
+
     private JsonArray toStagesJsonArray(List<SourceRecord> stages) {
         JsonArray arr = new JsonArray();
         for (SourceRecord stage : stages) {
             SyncService.StageRuntimeState runtime = syncService.getStageRuntimeState(stage.stageId());
+            String effectiveState = launchService.getStageGameState(stage.stageId()).orElse(runtime.state());
             StageService.StageSummary summary = stageService.readStageSummary(stage.stageId(), stage.publicKeyFingerprint());
             arr.add(stage.toJsonObject(
-                    runtime.state(),
+                    effectiveState,
                     runtime.lastErrorCopy(),
                     summary.stageRevision(),
                     summary.stageThemeColor()
@@ -1092,6 +1275,58 @@ public final class JsonRpcServer {
             throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Missing required integer parameter '" + key + "'");
         }
         return value;
+    }
+
+    private static JsonObject requireObjectParam(JsonObject params, String key) {
+        JsonElement el = params.get(key);
+        if (el == null || el.isJsonNull()) {
+            throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Missing required object parameter '" + key + "'");
+        }
+        if (!el.isJsonObject()) {
+            throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Parameter '" + key + "' must be a JSON object");
+        }
+        return el.getAsJsonObject();
+    }
+
+    private static List<String> optionalStringListParam(JsonObject params, String key) {
+        JsonElement el = params.get(key);
+        if (el == null || el.isJsonNull()) {
+            return List.of();
+        }
+        if (!el.isJsonArray()) {
+            throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Parameter '" + key + "' must be a JSON array of strings");
+        }
+        JsonArray arr = el.getAsJsonArray();
+        List<String> out = new ArrayList<>(arr.size());
+        for (int i = 0; i < arr.size(); i++) {
+            JsonElement item = arr.get(i);
+            if (item == null || !item.isJsonPrimitive() || !item.getAsJsonPrimitive().isString()) {
+                throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Parameter '" + key + "[" + i + "]' must be a string");
+            }
+            out.add(item.getAsString());
+        }
+        return out;
+    }
+
+    private static Long optionalNullableLongParam(JsonObject params, String key) {
+        JsonElement el = params.get(key);
+        if (el == null || el.isJsonNull()) {
+            return null;
+        }
+        if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) {
+            throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Parameter '" + key + "' must be an integer");
+        }
+        JsonPrimitive prim = el.getAsJsonPrimitive();
+        try {
+            double asDouble = prim.getAsDouble();
+            long asLong = prim.getAsLong();
+            if (Double.isNaN(asDouble) || Double.isInfinite(asDouble) || asDouble != (double) asLong) {
+                throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Parameter '" + key + "' must be an integer");
+            }
+            return asLong;
+        } catch (NumberFormatException e) {
+            throw new RpcException(RpcErrorCode.INVALID_PARAMS, "Parameter '" + key + "' must be an integer", e);
+        }
     }
 
     private static Integer optionalNullableIntParam(JsonObject params, String key) {

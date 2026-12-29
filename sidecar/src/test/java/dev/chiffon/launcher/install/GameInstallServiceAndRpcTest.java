@@ -501,20 +501,26 @@ class GameInstallServiceAndRpcTest {
     private static JsonObject waitForTaskFinished(BlockingQueue<JsonObject> events, String taskId, long timeoutMs)
             throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            JsonObject ev = events.poll(Math.max(10L, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
-            if (ev == null) {
-                break;
-            }
-            if ("event.taskFinished".equals(ev.get("method").getAsString())) {
-                JsonObject params = ev.getAsJsonObject("params");
-                JsonElement idEl = params.get("task_id");
-                if (idEl != null && taskId.equals(idEl.getAsString())) {
-                    return params;
+        java.util.List<JsonObject> deferred = new java.util.ArrayList<>();
+        try {
+            while (System.currentTimeMillis() < deadline) {
+                JsonObject ev = events.poll(Math.max(10L, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+                if (ev == null) {
+                    break;
+                }
+                if ("event.taskFinished".equals(ev.get("method").getAsString())) {
+                    JsonObject params = ev.getAsJsonObject("params");
+                    JsonElement idEl = params.get("task_id");
+                    if (idEl != null && taskId.equals(idEl.getAsString())) {
+                        return params;
+                    }
+                    deferred.add(ev);
                 }
             }
+            throw new AssertionError("Timed out waiting for event.taskFinished for task " + taskId);
+        } finally {
+            events.addAll(deferred);
         }
-        throw new AssertionError("Timed out waiting for event.taskFinished for task " + taskId);
     }
 
     private static void shutdownServer(JsonRpcServer server) {

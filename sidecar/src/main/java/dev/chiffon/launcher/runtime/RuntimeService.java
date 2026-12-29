@@ -180,6 +180,18 @@ public final class RuntimeService {
     }
 
     /**
+     * Detects and returns the highest-precedence ready Java runtime for {@code major}
+     * ({@code CUSTOM} &rarr; {@code MANAGED} &rarr; {@code BUNDLED_OR_HOST} for Java 21).
+     */
+    public Optional<JavaRuntimeInspector.JavaRuntimeInfo> detectSelectedJava(int major) {
+        ensureNotShuttingDown();
+        int validatedMajor = RuntimePlatform.validateSupportedMajor(major);
+        LauncherConfigStore.LauncherConfig config = configStore.load();
+        DetectionOutcome outcome = detectForMajor(validatedMajor, config);
+        return Optional.ofNullable(outcome.selected());
+    }
+
+    /**
      * Implements {@code runtime.detectJava}.
      */
     public JsonObject detectJava(DetectRequest request) {
